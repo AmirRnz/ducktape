@@ -1,0 +1,21 @@
+[package]
+name = "ducktape-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ducktape-protocol.workspace = true
+ducktape-crypto.workspace = true
+socket2.workspace = true
+rtrb.workspace = true
+reed-solomon-erasure.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_QoS",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
