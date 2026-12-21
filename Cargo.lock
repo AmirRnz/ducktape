@@ -149,6 +149,7 @@ dependencies = [
  "serde",
  "toml",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -201,6 +202,7 @@ dependencies = [
  "lz4_flex",
  "sha2",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

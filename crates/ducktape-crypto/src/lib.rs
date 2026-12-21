@@ -158,6 +158,7 @@ pub fn derive_pairing_key(
     okm
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compute_pairing_mac(
     pair_key: &[u8; 32],
     role_tag: &[u8],

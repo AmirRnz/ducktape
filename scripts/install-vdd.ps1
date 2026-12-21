@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Installs a signed Virtual Display Driver on Windows 11 PC so DuckTape can act as an
-    on-demand Smart-Sleep second monitor for your Windows 10 laptop.
+    Installs a signed Virtual Display Driver on the DuckTape Server PC to provide an
+    on-demand extended second monitor when a window is dragged or teleported to the Client.
 .DESCRIPTION
     Supports either:
       1) VirtualDrivers/Virtual-Display-Driver (MIT, open-source, MttVDD via Named Pipe)
-      2) Parsec VDD via winget (zero cert prompt, auto-unplug watchdog)
+      2) Parsec VDD via winget
 #>
 param(
     [ValidateSet("MttVDD", "ParsecVDD")]
@@ -62,5 +62,5 @@ if (-not $inf) {
 
 Write-Host "Installing driver $($inf.FullName) via pnputil..."
 pnputil.exe /add-driver $inf.FullName /install
-Write-Host "`nMttVDD installed! Open Windows Display Settings to position your virtual laptop monitor." -ForegroundColor Green
-Write-Host "Tip: Set the virtual monitor resolution to match your Windows 10 laptop and scaling to 100%." -ForegroundColor Cyan
+Write-Host "`nMttVDD installed! Open Windows Display Settings to position the virtual display." -ForegroundColor Green
+Write-Host "Tip: Match the virtual display resolution to your Client screen and set scaling to 100%." -ForegroundColor Cyan

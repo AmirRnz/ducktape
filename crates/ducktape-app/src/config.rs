@@ -35,14 +35,15 @@ impl PairedPeer {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
-    pub role: String, // "pc_host" or "laptop_client"
+    pub role: String, // "server" or "client" (legacy aliases: "pc_host", "laptop_client")
     pub hostname: String,
     pub secret_key_hex: String,
     pub discovery_port: u16,
     pub control_port: u16,
     pub input_port: u16,
     pub video_port: u16,
-    pub laptop_edge: MonitorEdge,
+    #[serde(alias = "laptop_edge")]
+    pub client_edge: MonitorEdge,
     pub vertical_offset_px: i32,
     pub edge_resistance_px: i32,
     pub corner_deadzone_px: i32,
@@ -85,14 +86,14 @@ impl AppConfig {
         }
         let id = IdentityKeypair::generate();
         let cfg = Self {
-            role: "pc_host".into(),
+            role: "server".into(),
             hostname: Self::default_hostname(),
             secret_key_hex: encode_hex(&id.secret_bytes()),
             discovery_port: DEFAULT_DISCOVERY_PORT,
             control_port: DEFAULT_CONTROL_PORT,
             input_port: DEFAULT_INPUT_PORT,
             video_port: DEFAULT_VIDEO_PORT,
-            laptop_edge: MonitorEdge::Right,
+            client_edge: MonitorEdge::Right,
             vertical_offset_px: 0,
             edge_resistance_px: 8,
             corner_deadzone_px: 48,
@@ -135,11 +136,17 @@ impl AppConfig {
     }
 
     pub fn device_role(&self) -> DeviceRole {
-        if self.role.eq_ignore_ascii_case("laptop_client") {
-            DeviceRole::LaptopClient
+        if self.role.eq_ignore_ascii_case("client")
+            || self.role.eq_ignore_ascii_case("laptop_client")
+        {
+            DeviceRole::Client
         } else {
-            DeviceRole::PcHost
+            DeviceRole::Server
         }
+    }
+
+    pub fn is_client(&self) -> bool {
+        self.device_role() == DeviceRole::Client
     }
 
     pub fn upsert_peer(
@@ -187,7 +194,7 @@ pub fn encode_hex(bytes: &[u8]) -> String {
 
 pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
     let t = s.trim();
-    if t.len() % 2 != 0 {
+    if !t.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(t.len() / 2);

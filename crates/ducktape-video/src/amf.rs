@@ -279,9 +279,9 @@ impl AmfH264Encoder {
             .map_err(|e| format!("LoadLibraryW(amfrt64.dll): {e}"))?;
 
         let init_result = (|| -> Result<Self, String> {
-            let qv_sym = unsafe { GetProcAddress(dll, PCSTR(b"AMFQueryVersion\0".as_ptr())) }
+            let qv_sym = unsafe { GetProcAddress(dll, PCSTR(c"AMFQueryVersion".as_ptr().cast())) }
                 .ok_or("missing AMFQueryVersion")?;
-            let init_sym = unsafe { GetProcAddress(dll, PCSTR(b"AMFInit\0".as_ptr())) }
+            let init_sym = unsafe { GetProcAddress(dll, PCSTR(c"AMFInit".as_ptr().cast())) }
                 .ok_or("missing AMFInit")?;
 
             let query_version: AmfQueryVersionFn = unsafe { std::mem::transmute(qv_sym) };

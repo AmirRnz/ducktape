@@ -55,15 +55,15 @@ impl std::error::Error for ProtoError {}
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceRole {
-    PcHost = 1,
-    LaptopClient = 2,
+    Server = 1,
+    Client = 2,
 }
 
 impl DeviceRole {
     pub fn from_u8(v: u8) -> Result<Self, ProtoError> {
         match v {
-            1 => Ok(Self::PcHost),
-            2 => Ok(Self::LaptopClient),
+            1 => Ok(Self::Server),
+            2 => Ok(Self::Client),
             _ => Err(ProtoError::InvalidVariant(v)),
         }
     }
@@ -959,7 +959,7 @@ mod tests {
     fn beacon_and_control_roundtrip() {
         let b = DiscoveryBeacon {
             version: PROTO_VERSION,
-            role: DeviceRole::PcHost,
+            role: DeviceRole::Server,
             device_id: [0xAB; 16],
             pubkey: [0xCD; 32],
             control_port: DEFAULT_CONTROL_PORT,
@@ -973,10 +973,10 @@ mod tests {
         let msgs = [
             ControlMsg::Hello {
                 version: PROTO_VERSION,
-                role: DeviceRole::LaptopClient,
+                role: DeviceRole::Client,
                 device_id: [1; 16],
                 static_pub: [2; 32],
-                hostname: "OLD-LAPTOP".into(),
+                hostname: "WORKSTATION-2".into(),
                 screen_w: 1366,
                 screen_h: 768,
                 dpi_pct: 100,

@@ -122,24 +122,22 @@ impl HybridVideoEncoder {
         if use_h264
             && let Some(amf) = self.amf_enc.as_mut()
             && let Some(tex) = gpu_tex
+            && let Ok(Some(h264)) = amf.encode_d3d11_texture(tex, force_keyframe)
+            && !h264.is_empty()
         {
-            if let Ok(Some(h264)) = amf.encode_d3d11_texture(tex, force_keyframe)
-                && !h264.is_empty()
-            {
-                self.was_in_motion = true;
-                self.refinement_pending = true;
-                self.tile_gen = self.tile_gen.wrapping_add(1);
-                let mut flags = cursor_flag;
-                if force_keyframe || mf_h264::has_idr_nalu(&h264) {
-                    flags |= VIDEO_FLAG_KEYFRAME;
-                }
-                return Some(EncodedFrame {
-                    codec: VideoCodec::H264AnnexB,
-                    flags,
-                    tile_gen: self.tile_gen,
-                    payload: h264,
-                });
+            self.was_in_motion = true;
+            self.refinement_pending = true;
+            self.tile_gen = self.tile_gen.wrapping_add(1);
+            let mut flags = cursor_flag;
+            if force_keyframe || mf_h264::has_idr_nalu(&h264) {
+                flags |= VIDEO_FLAG_KEYFRAME;
             }
+            return Some(EncodedFrame {
+                codec: VideoCodec::H264AnnexB,
+                flags,
+                tile_gen: self.tile_gen,
+                payload: h264,
+            });
         }
 
         // Fallback to MotionLite if heavy sustained motion without HW H.264

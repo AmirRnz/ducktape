@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity version="0.1.0.0" processorArchitecture="amd64" name="AmirRnz.DuckTape" type="win32"/>
-  <description>DuckTape Ultra-Low-Latency Software KVM &amp; Smart Second Monitor</description>
+  <description>DuckTape — Software KVM &amp; Virtual Display</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>

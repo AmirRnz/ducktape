@@ -28,6 +28,7 @@ pub struct DecodedVideoFrame {
 }
 
 /// Split an encoded frame into padded equal-size data shards + optional Reed-Solomon parity shards.
+#[allow(clippy::too_many_arguments)]
 pub fn packetize_with_fec(
     frame_id: u32,
     tile_gen: u32,
@@ -128,6 +129,7 @@ impl VideoSender {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn send_frame(
         &mut self,
         tile_gen: u32,
@@ -304,10 +306,8 @@ impl VideoAssembler {
 
         let full_len = asm.header.frame_len as usize;
         let mut payload = Vec::with_capacity(full_len);
-        for shard in &asm.shards[..data_n] {
-            if let Some(s) = shard {
-                payload.extend_from_slice(s);
-            }
+        for s in asm.shards[..data_n].iter().flatten() {
+            payload.extend_from_slice(s);
         }
         payload.truncate(full_len);
 

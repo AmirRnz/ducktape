@@ -549,9 +549,9 @@ impl DuckTileDecoder {
             let cy = row / 2;
             let dst = &mut self.canvas_bgra[row * row_bytes..];
             let y_row = &y_plane[row * w..];
-            for col in 0..w {
+            for (col, &y_val) in y_row.iter().enumerate().take(w) {
                 let cx = col / 2;
-                let y = i32::from(y_row[col]);
+                let y = i32::from(y_val);
                 let co = (i32::from(u_plane[cy * cw + cx]) - 128) << 1;
                 let cg = (i32::from(v_plane[cy * cw + cx]) - 128) << 1;
                 // Approximate inverse YCoCg

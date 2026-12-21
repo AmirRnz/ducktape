@@ -15,7 +15,7 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "AmirRnz\0"
-      VALUE "FileDescription", "DuckTape Ultra-Low-Latency KVM & Smart Second Monitor\0"
+      VALUE "FileDescription", "DuckTape — Software KVM & Virtual Display\0"
       VALUE "FileVersion", "0.1.0.0\0"
       VALUE "InternalName", "ducktape\0"
       VALUE "OriginalFilename", "ducktape.exe\0"

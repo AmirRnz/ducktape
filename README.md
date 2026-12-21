@@ -1,78 +1,116 @@
 <p align="center">
-  <img src="assets/ducktape.png" width="140" alt="DuckTape Logo"/>
+  <img src="assets/ducktape.png" width="128" alt="DuckTape"/>
 </p>
 
 <h1 align="center">DuckTape</h1>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-FFD22B.svg" alt="MIT License"/></a>
+  Fast, lightweight software KVM and on-demand virtual second display for Windows.
 </p>
 
-**Ultra-optimized, single-binary Windows 11 (PC) ↔ Windows 10 (Laptop) Software KVM & Smart Second Monitor.**
-
-Control your Windows 10 laptop beside your PC monitor with the same mouse and keyboard at near-zero software latency, and drag or teleport PC windows onto the laptop screen just like a second monitor—without burning CPU, GPU, or Wi-Fi airtime on your old laptop when no PC window is projected.
-
----
-
-## Easiest Setup: 1-Click Installer (`DuckTape-Setup.exe`)
-
-1. Run **`DuckTape-Setup.exe`** on your **Windows 11 PC** and on your **Windows 10 laptop** (Windows asks UAC permission **once**).
-2. The installer automatically detects Windows 11 (PC Host) vs Windows 10 (Laptop Client), and with one click:
-   - Installs to `C:\Program Files\DuckTape` + creates Desktop & Start Menu shortcuts + registers a clean Add/Remove Programs uninstaller.
-   - Configures LocalSubnet Windows Firewall rules (Private & Public Wi-Fi).
-   - Enables automatic startup on Windows boot (`Task Scheduler`, battery-safe & infinite runtime).
-   - Optimizes your Windows 10 laptop Wi-Fi power/roaming settings (when Laptop is selected).
-   - Launches DuckTape and opens **Settings & Monitor Layout** immediately.
-3. On one device click **Generate** to get a 6-digit PIN, enter it on the other device, click **Pair!**, drag the **Laptop** monitor tile to match your desk layout, and click **Save & Apply**.
-4. *(Optional, for native drag-onto-second-monitor on Windows 11)* Tick **"Install Virtual Second Monitor Driver"** during setup (or run `scripts\install-vdd.ps1` later).
-
-> **Portable mode (`ducktape.exe` only):** You can also copy `ducktape.exe` anywhere without installing—buttons in the tray/Settings automatically request 1-click UAC permission whenever setting Firewall or Auto-Start.
+<p align="center">
+  <a href="https://github.com/AmirRnz/ducktape/actions/workflows/ci.yml"><img src="https://github.com/AmirRnz/ducktape/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
+  <a href="https://github.com/AmirRnz/ducktape/releases"><img src="https://img.shields.io/github/v/release/AmirRnz/ducktape?color=F5C518" alt="Release"/></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64)-2F3640" alt="Platform"/>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-F5C518" alt="MIT License"/></a>
+</p>
 
 ---
 
-## Key Features & Performance Design
+DuckTape lets one keyboard and mouse seamlessly control two Windows machines side by side over your local network, and optionally extends your Server desktop onto the Client screen as an on-demand second display. When no windows are placed on the extended display, video capture and streaming sleep automatically so the Client uses zero decode overhead and operates normally as an independent PC.
 
-- **Zero-Bloat Native Binaries:** 100% pure Rust, zero `.NET`, zero `WebView2`, zero VC++ redistributable or external DLLs. Resident tray daemon uses ~8 MB private RAM and <0.05% idle CPU.
-- **Near-0ms KVM Input Pipeline:**
-  - Hybrid `WH_KEYBOARD_LL` + 2-instruction `WH_MOUSE_LL` blocker + dynamic `WM_INPUT` (`GetRawInputBuffer`) pre-acceleration deltas inside a wait-free `rtrb` SPSC ring buffer.
-  - Adaptive 250 Hz motion coalescing (prevents half-duplex Wi-Fi airtime saturation) with **0 ms immediate flush** on every click, keystroke, and wheel event.
-  - Last-8 discrete event tail + state bitmasks (`mod_mask`, `btn_mask` with 250 ms drag grace) over encrypted UDP (`ChaCha20-Poly1305` — 2–4× faster than AES-GCM on old CPUs lacking AES-NI) so keys and clicks never get stuck on packet loss.
-  - Separate `TCP_NODELAY` clipboard channel (text & LZ4 images) so large pastes never stall mouse movement.
-- **Smart-Sleep Virtual Second Monitor + Instant Window Teleport:**
-  - Works with any signed Virtual Display Driver (`VirtualDrivers/Virtual-Display-Driver` or `ParsecVDD` via `scripts/install-vdd.ps1`) OR an HDMI dummy plug — plus a **zero-driver single-window teleport fallback** (`Ctrl+Alt+Right`).
-  - **Smart-Sleep (`0%` Idle Overhead):** Automatically sleeps capture, encoding, and the laptop viewer whenever 0 PC windows occupy the virtual monitor, keeping your laptop in native Windows 10 mode. The instant you drag a window across the monitor edge (or press `Ctrl+Alt+Right`), the stream wakes.
-- **Adaptive Hybrid Codec (`DuckTile 4:4:4` + Hardware H.264):**
-  - Static UI & code/text use **DuckTile** (`MoveRect` + XOR-delta + planar RGB + `lz4_flex`) for pixel-exact 4:4:4 ClearType text and sub-millisecond decoding on decade-old laptop CPUs.
-  - Sustained full-screen motion automatically engages AMD AMF ultra-low-latency H.264 (or `DuckTile MotionLite` on GPUs too old for safe DXVA) and refines text back to 4:4:4 ~150 ms after motion stops.
-  - Automatically probes legacy WDDM 1.2/1.3 GPUs (Intel HD 3000/4000) to avoid `FLIP_DISCARD` / `NV12` SRV crashes, falling back smoothly through D3D11 `DISCARD` and GDI.
-- **Auto-Start, Auto-Link & Wi-Fi Scan Shield:**
-  - 4-layer discovery (cached peer IP unicast + per-physical-adapter broadcast + global broadcast + multicast `239.255.77.77`) + OS IP-change & sleep-resume triggers.
-  - `WlanSetInterface` disables periodic Windows 10 background Wi-Fi roaming scans (100–400 ms lag spikes) while linked.
+## Features
 
----
+- **Low-Latency Software KVM:** Moves pointer, keyboard, scroll, and clipboard (`Ctrl+C` / `Ctrl+V` for text and images) smoothly across any configured screen edge.
+- **Resilient Over Wi-Fi:** Adaptive 250 Hz motion coalescing with immediate discrete event flushes, an unacked event tail + state bitmask recovery over UDP so keys or mouse buttons never get stuck on packet loss, and automatic suppression of periodic Windows Wi-Fi background roaming scans while connected.
+- **On-Demand Extended Display (Smart-Sleep):** Pairs with an open-source Virtual Display Driver (`MttVDD` / `ParsecVDD`) or a fallback single-window teleport shortcut (`Ctrl+Alt+Right`). Capture and encoding sleep completely whenever no Server windows occupy the virtual monitor.
+- **Hybrid `DuckTile` + Hardware H.264 Pipeline:** Streams crisp lossless 4:4:4 `MoveRect` + XOR-delta LZ4 tiles (`DuckTile`) for desktop text and code, automatically switches to low-latency hardware H.264 during sustained full-screen motion, and adapts swapchain/decoder presentation for older WDDM GPUs.
+- **End-to-End Local Encryption:** Peer authentication via X25519 key exchange + 6-digit PIN verification, with all control, input, and video streams encrypted using `ChaCha20-Poly1305` on your LAN. Zero cloud services or accounts required.
+- **Small Native Footprint:** Pure Rust binaries compiled directly against Win32, Direct2D, Direct3D 11, and DXGI with no `.NET`, runtime redistributables, or embedded browser engines.
+
+## Platform Support & Requirements
+
+| Component | Supported Platforms |
+| :--- | :--- |
+| **Operating System** | Windows 10 (1809+) and Windows 11 (x64) |
+| **Architecture** | `x86_64` |
+| **Network** | Local LAN (Ethernet and/or Wi-Fi on the same subnet) |
+| **Privileges** | Standard user for daily operation; UAC prompt once for firewall rules, sign-in auto-start, or installer |
+
+> **Scope:** Windows x64 is the currently supported target. Cross-platform support (Linux / macOS) is planned for future releases.
+
+## Installation & Quick Start
+
+Download the latest release from [**GitHub Releases**](https://github.com/AmirRnz/ducktape/releases):
+
+1. **Installer (Recommended):** Run `DuckTape-Setup.exe` on both machines.
+   - Choose **Server** on the PC whose mouse and keyboard you want to share.
+   - Choose **Client** on the PC whose screen sits beside it.
+   - The installer configures LocalSubnet firewall rules, optional sign-in startup, and launches DuckTape into Settings.
+2. **Portable Executable:** Download `ducktape.exe` and run it directly without installation. Firewall and startup rules can be configured with one click inside Settings or the tray menu.
+
+### Pairing Your Devices
+
+1. Open **Settings** on both machines (opens automatically on first launch if unpaired).
+2. Confirm one machine is set to **Server** and the other to **Client**.
+3. On one machine, click **Generate** to create a 6-digit pairing PIN.
+4. Type that PIN on the other machine and click **Pair**.
+5. On the **Server**, drag the **Client** monitor tile to match your physical desk layout and click **Save & Apply**.
+
+### Virtual Second Display (Optional)
+
+To drag any application window smoothly across the screen edge onto the Client:
+- Tick **Install Virtual Display Driver** during Server installation, or click **Virtual Display Driver** in Settings (runs `scripts/install-vdd.ps1`).
+- Without a virtual display driver installed, you can still stream the active foreground window using `Ctrl+Alt+Right`.
 
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + Alt + Right` | **Teleport** active PC window to Laptop (or stream active window without a virtual display) |
-| `Ctrl + Alt + Space` | **Toggle** between projected PC monitor and native Windows 10 laptop view |
-| `Ctrl + Alt + Shift + R` | **Emergency Release** cursor/keys back to PC |
+| `Ctrl + Alt + Right` | Send the active Server window to the Client display |
+| `Ctrl + Alt + Space` | Toggle between the extended display view and the Client desktop |
+| `Ctrl + Alt + Shift + R` | Release captured mouse and keyboard back to the Server |
 
----
+## CLI Reference
 
-## Build from Source
+```text
+ducktape.exe                    Start system tray daemon
+ducktape.exe --settings         Open Settings window
+ducktape.exe --server           Start in Server role
+ducktape.exe --client           Start in Client role
+ducktape.exe --pair [PIN]       Trigger PIN pairing on running daemon
+ducktape.exe --status           Query running daemon status
+ducktape.exe --quit             Shut down running daemon cleanly
+ducktape.exe --benchmark        Run local input, codec & GPU benchmarks
+```
 
-Requires Rust (`stable-x86_64-pc-windows-gnu`) and MSYS2 `mingw-w64-x86_64-binutils` (`as`, `dlltool`, `windres`):
+`DuckTape-Setup.exe` also supports silent deployment via `--silent --role server|client`, `--verify-payload`, and `--uninstall`.
+
+## Architecture
+
+DuckTape separates control, input, and video streams to prevent head-of-line blocking:
+- **Discovery:** UDP probe beacons (`41970`) across cached peer IP, per-interface subnet broadcast, global broadcast, and multicast (`239.255.77.77`).
+- **Control & Clipboard:** `TCP_NODELAY` channel (`41971`) for key exchange, display wake/sleep signals, and clipboard transfers.
+- **Input:** Raw Input + low-level hooks over a wait-free SPSC ring buffer into encrypted UDP (`41972`).
+- **Video:** Adaptive hybrid DXGI Desktop Duplication encoder (`DuckTile` 4:4:4 + hardware H.264) over paced UDP with Reed-Solomon FEC (`41973`).
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design trade-offs.
+
+## Building from Source
+
+Requires [Rust](https://rustup.rs/) (`stable-x86_64-pc-windows-gnu` toolchain) and MSYS2 `mingw-w64-x86_64-binutils` (`windres`, `dlltool`, `as`, `ld`):
 
 ```powershell
+# Run workspace unit tests and build dist\ducktape.exe + dist\DuckTape-Setup.exe
 .\scripts\build.ps1 -Test -Release
 ```
 
-Architecture & engineering comparisons are documented in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+## Roadmap
 
----
+- Multi-client layout topologies beyond 1:1 Server–Client pairs
+- Linux (Wayland/X11) and macOS Client/Server support
+- Signed installer binaries
 
 ## License
 
-DuckTape is open-source software licensed under the **MIT License** — see [LICENSE](LICENSE) for full text. Anyone is free to use, modify, distribute, and build upon it with attribution.
+DuckTape is released under the [MIT License](LICENSE).

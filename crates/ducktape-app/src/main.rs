@@ -90,9 +90,9 @@ fn main() {
                 }
                 return;
             }
-            "--host" => {
+            "--server" | "--host" => {
                 let mut cfg = AppConfig::load_or_create();
-                cfg.role = "pc_host".into();
+                cfg.role = "server".into();
                 let _ = cfg.save();
                 maybe_open_first_run_settings(&cfg, &args);
                 let state = SharedTelemetry::new(cfg);
@@ -101,7 +101,7 @@ fn main() {
             }
             "--client" => {
                 let mut cfg = AppConfig::load_or_create();
-                cfg.role = "laptop_client".into();
+                cfg.role = "client".into();
                 let _ = cfg.save();
                 maybe_open_first_run_settings(&cfg, &args);
                 let state = SharedTelemetry::new(cfg);
@@ -111,16 +111,16 @@ fn main() {
             "--help" | "-h" => {
                 attach_cli_console();
                 println!(
-                    "DuckTape v0.1.0 — Near-0ms KVM & Smart Second Monitor\n\
+                    "DuckTape 0.1.0 — Software KVM & Virtual Second Display for Windows\n\
                      Usage:\n\
                        ducktape.exe                    Start system tray daemon\n\
-                       ducktape.exe --settings         Open Settings & Monitor Layout UI\n\
-                       ducktape.exe --host             Set role=pc_host and start tray daemon\n\
-                       ducktape.exe --client           Set role=laptop_client and start tray daemon\n\
+                       ducktape.exe --settings         Open Settings window\n\
+                       ducktape.exe --server           Start in Server role (shares mouse, keyboard & display)\n\
+                       ducktape.exe --client           Start in Client role (receives input & extended display)\n\
                        ducktape.exe --pair [PIN]       Trigger PIN pairing on running daemon\n\
                        ducktape.exe --status           Query running daemon status\n\
                        ducktape.exe --quit             Shut down running daemon cleanly\n\
-                       ducktape.exe --benchmark        Run KVM, DuckTile, DXGI & AMF benchmarks\n\
+                       ducktape.exe --benchmark        Run local input, codec & GPU benchmarks\n\
                        ducktape.exe --install-autostart\n\
                        ducktape.exe --uninstall-autostart\n\
                        ducktape.exe --setup-firewall"

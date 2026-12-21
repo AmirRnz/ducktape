@@ -1,4 +1,4 @@
-name: Build & Release DuckTape
+name: Release
 
 on:
   push:
@@ -21,6 +21,7 @@ jobs:
           toolchain: stable-x86_64-pc-windows-gnu
 
       - name: Install MSYS2 mingw-w64-x86_64-binutils
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -29,15 +30,28 @@ jobs:
 
       - name: Run tests & build release binaries
         shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: "4"
         run: |
-          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          $msysRoot = "${{ steps.msys2.outputs.msys2-location }}"
+          $candidates = @(
+            "$msysRoot\mingw64\bin",
+            "C:\msys64\mingw64\bin"
+          ) | Where-Object { Test-Path $_ }
+          $env:PATH = (($candidates -join ";") + ";" + $env:PATH)
+          where.exe windres.exe
           .\scripts\build.ps1 -Test -Release
 
-      - name: Verify installer & release binaries
+      - name: Verify release binaries & generate SHA256SUMS
         shell: pwsh
         run: |
-          Test-Path dist/ducktape.exe
-          Test-Path dist/DuckTape-Setup.exe
+          if (-not (Test-Path dist/ducktape.exe) -or -not (Test-Path dist/DuckTape-Setup.exe)) {
+              throw "Missing release binaries in dist/"
+          }
+          Get-FileHash dist/DuckTape-Setup.exe, dist/ducktape.exe -Algorithm SHA256 |
+              ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
+              Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-Content dist/SHA256SUMS.txt
 
       - name: Upload Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
@@ -46,4 +60,5 @@ jobs:
           files: |
             dist/DuckTape-Setup.exe
             dist/ducktape.exe
+            dist/SHA256SUMS.txt
           generate_release_notes: true

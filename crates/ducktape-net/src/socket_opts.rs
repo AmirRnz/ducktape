@@ -201,22 +201,24 @@ impl QosFlowGuard {
         let IpAddr::V4(v4) = dest.ip() else {
             return None;
         };
-        let mut version = QOS_VERSION {
+        let version = QOS_VERSION {
             MajorVersion: 1,
             MinorVersion: 0,
         };
         let mut qos_handle = HANDLE::default();
         unsafe {
-            if !QOSCreateHandle(&mut version, &mut qos_handle).as_bool() {
+            if !QOSCreateHandle(&version, &mut qos_handle).as_bool() {
                 return None;
             }
-            let mut sin = SOCKADDR_IN::default();
-            sin.sin_family = AF_INET;
-            sin.sin_port = dest.port().to_be();
-            sin.sin_addr = IN_ADDR {
-                S_un: windows::Win32::Networking::WinSock::IN_ADDR_0 {
-                    S_addr: u32::from_ne_bytes(v4.octets()),
+            let mut sin = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: dest.port().to_be(),
+                sin_addr: IN_ADDR {
+                    S_un: windows::Win32::Networking::WinSock::IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(v4.octets()),
+                    },
                 },
+                ..Default::default()
             };
             let traffic = match class {
                 QosClass::Voice => QOSTrafficTypeVoice,

@@ -36,7 +36,7 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
-        root.join("scripts").join("optimize-wifi-laptop.ps1").display()
+        root.join("scripts").join("optimize-wifi.ps1").display()
     );
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());

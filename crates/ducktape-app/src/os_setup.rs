@@ -59,7 +59,7 @@ pub fn install_autostart() -> Result<String, String> {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>DuckTape Ultra-Low-Latency KVM and Virtual Second Monitor</Description>
+    <Description>DuckTape — Software KVM and Virtual Display</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -212,8 +212,8 @@ fn set_hkcu_run_entry(val: Option<&str>) -> Result<(), String> {
     }
 }
 
-/// Configure Windows Firewall inbound/outbound rules scoped strictly to LocalSubnet
-/// across BOTH Private and Public Wi-Fi profiles (critical for old Win10 laptops on Public Wi-Fi!).
+/// Configure Windows Firewall inbound rules scoped to LocalSubnet
+/// across both Private and Public network profiles.
 pub fn setup_firewall_rules() -> Result<String, String> {
     let exe = current_exe_path();
     let exe_str = exe.to_string_lossy().to_string();

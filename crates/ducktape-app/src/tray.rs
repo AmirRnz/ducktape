@@ -194,7 +194,7 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
     let hicon = unsafe {
         LoadImageW(
             Some(hinst.into()),
-            PCWSTR(1usize as *const u16),
+            PCWSTR(std::ptr::without_provenance::<u16>(1)),
             IMAGE_ICON,
             0,
             0,
@@ -329,7 +329,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     *ctx.state.pairing_pin.lock().unwrap() = Some(pin.clone());
                     ctx.state.wake_discovery_flag.store(true, Ordering::Release);
                     let body = wide(&format!(
-                        "DuckTape Pairing PIN: {pin}\n\nEnter this same PIN in Settings on your other device."
+                        "DuckTape Pairing PIN: {pin}\n\nEnter this PIN in DuckTape Settings on the other PC."
                     ));
                     let cap = wide("DuckTape — Pair Device");
                     unsafe {
@@ -404,26 +404,26 @@ fn show_context_menu(ctx: &TrayCtx) {
             menu,
             MF_STRING,
             IDM_SETTINGS,
-            PCWSTR(wide("Open Settings & Monitor Layout...").as_ptr()),
+            PCWSTR(wide("Open Settings...").as_ptr()),
         );
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             IDM_PAIR,
-            PCWSTR(wide("Pair New Device (Show PIN)...").as_ptr()),
+            PCWSTR(wide("Pair New Device...").as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             IDM_TELEPORT,
-            PCWSTR(wide("Send Active Window to Laptop\tCtrl+Alt+Right").as_ptr()),
+            PCWSTR(wide("Send Active Window to Client\tCtrl+Alt+Right").as_ptr()),
         );
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             IDM_TOGGLE_DISPLAY,
-            PCWSTR(wide("Toggle Laptop / Second Monitor\tCtrl+Alt+Space").as_ptr()),
+            PCWSTR(wide("Toggle Extended Display\tCtrl+Alt+Space").as_ptr()),
         );
         let gm_flags = if ctx.state.game_mode.load(Ordering::Relaxed) {
             MF_STRING | MF_CHECKED
@@ -434,14 +434,14 @@ fn show_context_menu(ctx: &TrayCtx) {
             menu,
             gm_flags,
             IDM_GAME_MODE,
-            PCWSTR(wide("Game Mode (Relative Mouse)").as_ptr()),
+            PCWSTR(wide("Relative Mouse (Games)").as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             IDM_INSTALL_VDD,
-            PCWSTR(wide("Setup Virtual Display Driver...").as_ptr()),
+            PCWSTR(wide("Install Virtual Display Driver...").as_ptr()),
         );
         let as_flags = if is_autostart_enabled() {
             MF_STRING | MF_CHECKED
@@ -452,22 +452,22 @@ fn show_context_menu(ctx: &TrayCtx) {
             menu,
             as_flags,
             IDM_AUTOSTART,
-            PCWSTR(wide("Start Automatically with Windows").as_ptr()),
+            PCWSTR(wide("Start with Windows").as_ptr()),
         );
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             IDM_FIREWALL,
-            PCWSTR(wide("Configure LocalSubnet Firewall").as_ptr()),
+            PCWSTR(wide("Configure Firewall Rules").as_ptr()),
         );
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             IDM_RELEASE_INPUT,
-            PCWSTR(wide("Emergency Release Cursor\tCtrl+Alt+Shift+R").as_ptr()),
+            PCWSTR(wide("Release Input\tCtrl+Alt+Shift+R").as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, PCWSTR(wide("Exit DuckTape").as_ptr()));
+        let _ = AppendMenuW(menu, MF_STRING, IDM_EXIT, PCWSTR(wide("Quit DuckTape").as_ptr()));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);

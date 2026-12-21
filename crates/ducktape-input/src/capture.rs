@@ -46,9 +46,9 @@ const HOTKEY_TOGGLE_DISPLAY: i32 = 3;
 
 #[derive(Clone, Debug)]
 pub struct CaptureLayout {
-    pub pc_rect: RECT,
-    pub laptop_w: i32,
-    pub laptop_h: i32,
+    pub server_rect: RECT,
+    pub client_w: i32,
+    pub client_h: i32,
     pub edge: MonitorEdge,
     pub vertical_offset_px: i32,
     pub edge_resistance_px: i32,
@@ -59,14 +59,14 @@ pub struct CaptureLayout {
 impl Default for CaptureLayout {
     fn default() -> Self {
         Self {
-            pc_rect: RECT {
+            server_rect: RECT {
                 left: 0,
                 top: 0,
                 right: 1920,
                 bottom: 1080,
             },
-            laptop_w: 1366,
-            laptop_h: 768,
+            client_w: 1366,
+            client_h: 768,
             edge: MonitorEdge::Right,
             vertical_offset_px: 0,
             edge_resistance_px: 8,
@@ -108,17 +108,17 @@ impl SharedCaptureState {
             capturing: AtomicBool::new(false),
             edge_guard_empty_vdd: AtomicBool::new(true),
             dragging_window: AtomicBool::new(false),
-            remote_w: AtomicI32::new(layout.laptop_w.max(1)),
-            remote_h: AtomicI32::new(layout.laptop_h.max(1)),
-            remote_x: AtomicI32::new(layout.laptop_w / 2),
-            remote_y: AtomicI32::new(layout.laptop_h / 2),
+            remote_w: AtomicI32::new(layout.client_w.max(1)),
+            remote_h: AtomicI32::new(layout.client_h.max(1)),
+            remote_x: AtomicI32::new(layout.client_w / 2),
+            remote_y: AtomicI32::new(layout.client_h / 2),
             edge_u8: AtomicU8::new(layout.edge as u8),
             edge_resistance: AtomicI32::new(layout.edge_resistance_px.max(0)),
             corner_deadzone: AtomicI32::new(layout.corner_deadzone_px.max(0)),
-            pc_left: AtomicI32::new(layout.pc_rect.left),
-            pc_top: AtomicI32::new(layout.pc_rect.top),
-            pc_right: AtomicI32::new(layout.pc_rect.right),
-            pc_bottom: AtomicI32::new(layout.pc_rect.bottom),
+            pc_left: AtomicI32::new(layout.server_rect.left),
+            pc_top: AtomicI32::new(layout.server_rect.top),
+            pc_right: AtomicI32::new(layout.server_rect.right),
+            pc_bottom: AtomicI32::new(layout.server_rect.bottom),
             vdd_present: AtomicBool::new(vdd_present),
             vdd_left: AtomicI32::new(vl),
             vdd_top: AtomicI32::new(vt),
@@ -128,17 +128,17 @@ impl SharedCaptureState {
     }
 
     pub fn update_layout(&self, layout: &CaptureLayout) {
-        self.remote_w.store(layout.laptop_w.max(1), Ordering::Release);
-        self.remote_h.store(layout.laptop_h.max(1), Ordering::Release);
+        self.remote_w.store(layout.client_w.max(1), Ordering::Release);
+        self.remote_h.store(layout.client_h.max(1), Ordering::Release);
         self.edge_u8.store(layout.edge as u8, Ordering::Release);
         self.edge_resistance
             .store(layout.edge_resistance_px.max(0), Ordering::Release);
         self.corner_deadzone
             .store(layout.corner_deadzone_px.max(0), Ordering::Release);
-        self.pc_left.store(layout.pc_rect.left, Ordering::Release);
-        self.pc_top.store(layout.pc_rect.top, Ordering::Release);
-        self.pc_right.store(layout.pc_rect.right, Ordering::Release);
-        self.pc_bottom.store(layout.pc_rect.bottom, Ordering::Release);
+        self.pc_left.store(layout.server_rect.left, Ordering::Release);
+        self.pc_top.store(layout.server_rect.top, Ordering::Release);
+        self.pc_right.store(layout.server_rect.right, Ordering::Release);
+        self.pc_bottom.store(layout.server_rect.bottom, Ordering::Release);
         match layout.virtual_monitor_rect {
             Some(r) => {
                 self.vdd_left.store(r.left, Ordering::Release);
@@ -555,7 +555,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             }
         }
 
-        // Local PC mode: monitor edge crossing
+        // Local Server mode: monitor edge crossing
         if msg == WM_MOUSEMOVE {
             if st.ignore_next_warp {
                 st.ignore_next_warp = false;
@@ -567,7 +567,7 @@ unsafe extern "system" fn low_level_mouse_proc(
             }
 
             // If user is holding Left mouse button while dragging a window onto an active virtual display,
-            // do NOT hijack to native KVM so Windows 11 moves the window naturally onto the virtual monitor!
+            // do NOT hijack to KVM so Windows moves the window naturally onto the virtual monitor.
             let dragging_vdd = st.shared.vdd_present.load(Ordering::Relaxed)
                 && !st.shared.edge_guard_empty_vdd.load(Ordering::Relaxed)
                 || st.shared.dragging_window.load(Ordering::Relaxed);

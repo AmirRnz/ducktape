@@ -192,41 +192,39 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
         while !state.stop_flag.load(Ordering::Acquire)
             && !state.reload_flag.load(Ordering::Acquire)
         {
-            if ip_flag
+            if (ip_flag
                 .as_ref()
                 .is_some_and(|f| f.swap(false, Ordering::AcqRel))
-                || state.wake_discovery_flag.swap(false, Ordering::AcqRel)
+                || state.wake_discovery_flag.swap(false, Ordering::AcqRel))
+                && let Some(d) = disc.as_mut()
             {
-                if let Some(d) = disc.as_mut() {
-                    d.refresh_adapters();
-                    d.send_probes();
-                }
+                d.refresh_adapters();
+                d.send_probes();
             }
 
             // 1. Check incoming TCP peer connection
             if let Some(l) = &listener
                 && let Ok((mut stream, addr)) = l.accept()
+                && tune_tcp_stream(&stream).is_ok()
             {
-                if tune_tcp_stream(&stream).is_ok() {
-                    let pin_opt = state.pairing_pin.lock().unwrap().clone();
-                    let auth_res = if let Some(pin) = pin_opt {
-                        pair_as_responder(&mut stream, &identity, &caps, &pin)
-                    } else {
-                        let cfg_snap = state.config.lock().unwrap().clone();
-                        auth_session_responder(&mut stream, &identity, &caps, |did, spub| {
-                            cfg_snap.paired_peers.iter().any(|p| {
-                                p.device_id() == Some(*did) && p.static_pub() == Some(*spub)
-                            })
+                let pin_opt = state.pairing_pin.lock().unwrap().clone();
+                let auth_res = if let Some(pin) = pin_opt {
+                    pair_as_responder(&mut stream, &identity, &caps, &pin)
+                } else {
+                    let cfg_snap = state.config.lock().unwrap().clone();
+                    auth_session_responder(&mut stream, &identity, &caps, |did, spub| {
+                        cfg_snap.paired_peers.iter().any(|p| {
+                            p.device_id() == Some(*did) && p.static_pub() == Some(*spub)
                         })
+                    })
+                };
+                if let Ok((peer_info, cipher)) = auth_res {
+                    let peer_ip = match addr.ip() {
+                        IpAddr::V4(v4) => v4,
+                        _ => Ipv4Addr::LOCALHOST,
                     };
-                    if let Ok((peer_info, cipher)) = auth_res {
-                        let peer_ip = match addr.ip() {
-                            IpAddr::V4(v4) => v4,
-                            _ => Ipv4Addr::LOCALHOST,
-                        };
-                        session_pair = Some((stream, peer_ip, peer_info, cipher));
-                        break;
-                    }
+                    session_pair = Some((stream, peer_ip, peer_info, cipher));
+                    break;
                 }
             }
 
@@ -241,15 +239,16 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
                 let cfg_snap = state.config.lock().unwrap().clone();
 
                 // Direct manual IP override connect (for pairing/roaming when multicast blocked)
-                let mut candidate: Option<(Ipv4Addr, u16, Option<[u8; 32]>, [u8; 16])> = None;
+                type DialCandidate = (Ipv4Addr, u16, Option<[u8; 32]>, [u8; 16]);
+                let mut candidate: Option<DialCandidate> = None;
                 for p in &peers {
                     let trusted = cfg_snap.paired_peers.iter().find(|tp| {
                         tp.device_id() == Some(p.beacon.device_id)
                     });
                     if let Some(tp) = trusted {
                         if let Some(spub) = tp.static_pub() {
-                            // Host dials immediately; client also dials after 2s tie-break
-                            if role == DeviceRole::PcHost
+                            // Server dials immediately; client also dials on tie-break
+                            if role == DeviceRole::Server
                                 || identity.device_id() < p.beacon.device_id
                             {
                                 candidate =
@@ -258,7 +257,7 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
                             }
                         }
                     } else if pin_opt.is_some()
-                        && (role == DeviceRole::PcHost || identity.device_id() < p.beacon.device_id)
+                        && (role == DeviceRole::Server || identity.device_id() < p.beacon.device_id)
                     {
                         candidate = Some((
                             p.ip,
@@ -272,7 +271,7 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
 
                 if candidate.is_none()
                     && let Ok(manual_ip) = cfg_snap.peer_ip_override.trim().parse::<Ipv4Addr>()
-                    && (role == DeviceRole::PcHost || pin_opt.is_some())
+                    && (role == DeviceRole::Server || pin_opt.is_some())
                 {
                     let spub = cfg_snap.primary_peer().and_then(|tp| tp.static_pub());
                     if spub.is_some() || pin_opt.is_some() {
@@ -411,10 +410,10 @@ fn run_active_session(
     let mut _wifi_guard = None;
     let mut viewer_wake_flag: Option<Arc<AtomicBool>> = None;
 
-    if cfg.device_role() == DeviceRole::PcHost {
+    if cfg.device_role() == DeviceRole::Server {
         let (primary_mon, virtual_mon) =
             pick_primary_and_virtual(Some(cfg.preferred_virtual_monitor.as_str()));
-        let pc_rect = primary_mon
+        let server_rect = primary_mon
             .as_ref()
             .map(|m| m.rect)
             .unwrap_or(RECT {
@@ -424,10 +423,10 @@ fn run_active_session(
                 bottom: 1080,
             });
         let layout = CaptureLayout {
-            pc_rect,
-            laptop_w: i32::from(peer.screen_w.max(640)),
-            laptop_h: i32::from(peer.screen_h.max(480)),
-            edge: cfg.laptop_edge,
+            server_rect,
+            client_w: i32::from(peer.screen_w.max(640)),
+            client_h: i32::from(peer.screen_h.max(480)),
+            edge: cfg.client_edge,
             vertical_offset_px: cfg.vertical_offset_px,
             edge_resistance_px: cfg.edge_resistance_px,
             corner_deadzone_px: cfg.corner_deadzone_px,
@@ -498,7 +497,7 @@ fn run_active_session(
             .unwrap();
         worker_threads.push(vid_thread);
     } else {
-        // Laptop Client
+        // Client role
         if cfg.wifi_shield {
             _wifi_guard = WifiLatencyGuard::acquire();
         }
@@ -534,7 +533,7 @@ fn run_active_session(
             .unwrap();
         worker_threads.push(in_rx_thread);
 
-        // Laptop Video Receiver + Renderer
+        // Client Video Receiver + Renderer
         let latest_slot: Arc<(Mutex<Option<DecodedVideoFrame>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let slot_rx = Arc::clone(&latest_slot);

@@ -233,6 +233,7 @@ pub struct DiscoveryEngine {
 }
 
 impl DiscoveryEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         port: u16,
         role: DeviceRole,

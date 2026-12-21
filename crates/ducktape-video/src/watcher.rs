@@ -64,9 +64,7 @@ pub fn get_window_bounds(hwnd: HWND) -> Option<RECT> {
             std::mem::size_of::<RECT>() as u32,
         )
     };
-    if hr.is_ok() {
-        Some(rect)
-    } else if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+    if hr.is_ok() || unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
         Some(rect)
     } else {
         None

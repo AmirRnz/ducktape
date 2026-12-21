@@ -647,13 +647,12 @@ where
         match sock.recv_from(&mut rx_buf) {
             Ok((n, src)) => {
                 cmds.clear();
-                if let Some(ack) = engine.process_packet(&mut cipher, &rx_buf[..n], &mut cmds) {
-                    if let Ok(an) = ack.encode_into(&mut ack_plain)
-                        && let Ok(sn) =
-                            cipher.seal_next(b"dt-ack", &ack_plain[..an], &mut ack_sealed)
-                    {
-                        let _ = sock.send_to(&ack_sealed[..sn], src);
-                    }
+                if let Some(ack) = engine.process_packet(&mut cipher, &rx_buf[..n], &mut cmds)
+                    && let Ok(an) = ack.encode_into(&mut ack_plain)
+                    && let Ok(sn) =
+                        cipher.seal_next(b"dt-ack", &ack_plain[..an], &mut ack_sealed)
+                {
+                    let _ = sock.send_to(&ack_sealed[..sn], src);
                 }
                 if !cmds.is_empty() {
                     on_commands(&cmds);

@@ -75,7 +75,7 @@ fn read_clipboard(hwnd: HWND) -> Option<( [u8; 32], ClipboardOutgoing )> {
         return None;
     }
     let seq = unsafe { GetClipboardSequenceNumber() } as u64;
-    let out = unsafe {
+    unsafe {
         let h_text = GetClipboardData(CF_UNICODETEXT.0 as u32).ok();
         if let Some(h) = h_text {
             let hg = HGLOBAL(h.0);
@@ -117,8 +117,7 @@ fn read_clipboard(hwnd: HWND) -> Option<( [u8; 32], ClipboardOutgoing )> {
         }
         let _ = CloseClipboard();
         None
-    };
-    out
+    }
 }
 
 fn write_clipboard(hwnd: HWND, msg: &ControlMsg) -> Option<[u8; 32]> {

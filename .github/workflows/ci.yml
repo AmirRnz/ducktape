@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust GNU toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          components: clippy
+
+      - name: Install MSYS2 mingw-w64-x86_64-binutils
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-binutils
+
+      - name: Check toolchain & run clippy + tests + release build
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          $msysRoot = "${{ steps.msys2.outputs.msys2-location }}"
+          $candidates = @(
+            "$msysRoot\mingw64\bin",
+            "C:\msys64\mingw64\bin"
+          ) | Where-Object { Test-Path $_ }
+          $env:PATH = (($candidates -join ";") + ";" + $env:PATH)
+          where.exe windres.exe
+          cargo clippy --workspace --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\build.ps1 -Test -Release
+          if (-not (Test-Path dist/ducktape.exe) -or -not (Test-Path dist/DuckTape-Setup.exe)) {
+              throw "Release build did not produce expected dist/ binaries"
+          }
