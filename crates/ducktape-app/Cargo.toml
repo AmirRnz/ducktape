@@ -2,6 +2,9 @@
 name = "ducktape-app"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
 build = "build.rs"
 
 [[bin]]

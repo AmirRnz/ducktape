@@ -1,0 +1,49 @@
+name: Build & Release DuckTape
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust GNU toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+
+      - name: Install MSYS2 mingw-w64-x86_64-binutils
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-binutils
+
+      - name: Run tests & build release binaries
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\msys64\mingw64\bin;$env:PATH"
+          .\scripts\build.ps1 -Test -Release
+
+      - name: Verify installer & release binaries
+        shell: pwsh
+        run: |
+          Test-Path dist/ducktape.exe
+          Test-Path dist/DuckTape-Setup.exe
+
+      - name: Upload Release Assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/DuckTape-Setup.exe
+            dist/ducktape.exe
+          generate_release_notes: true

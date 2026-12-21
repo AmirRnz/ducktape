@@ -1,7 +1,7 @@
 use crate::engine::SharedTelemetry;
 use crate::os_setup::{
-    install_autostart, is_autostart_enabled, setup_firewall_rules, spawn_ipc_server,
-    uninstall_autostart,
+    install_autostart_easy, is_autostart_enabled, setup_firewall_easy, spawn_ipc_server,
+    uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
 use std::os::windows::process::CommandExt;
@@ -355,13 +355,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 IDM_INSTALL_VDD => spawn_vdd_script(),
                 IDM_AUTOSTART => {
                     if is_autostart_enabled() {
-                        let _ = uninstall_autostart();
+                        let _ = uninstall_autostart_easy();
                     } else {
-                        let _ = install_autostart();
+                        let _ = install_autostart_easy();
                     }
                 }
                 IDM_FIREWALL => {
-                    let _ = setup_firewall_rules();
+                    let _ = setup_firewall_easy();
                 }
                 IDM_RELEASE_INPUT => ctx.state.force_release_flag.store(true, Ordering::Release),
                 IDM_EXIT => {

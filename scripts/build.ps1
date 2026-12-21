@@ -10,19 +10,42 @@ if (Test-Path $mingwBin) {
 }
 
 $root = Split-Path -Parent $PSScriptRoot
+$targetDir = if ($env:CARGO_TARGET_DIR) {
+    $env:CARGO_TARGET_DIR
+} elseif ((Get-PSDrive C).Free -lt 3GB -and (Test-Path "E:\")) {
+    "E:\DuckTape_target"
+} else {
+    "$root\target"
+}
+$env:CARGO_TARGET_DIR = $targetDir
+if (-not $env:CARGO_BUILD_JOBS) {
+    $env:CARGO_BUILD_JOBS = "1"
+}
+
 Push-Location $root
 try {
     if ($Test) {
         cargo test --workspace
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     if ($Release) {
-        cargo build --release
         New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
-        Copy-Item "$root\target\x86_64-pc-windows-gnu\release\ducktape.exe" "$root\dist\ducktape.exe" -Force
-        Write-Host "Built dist\ducktape.exe ($((Get-Item "$root\dist\ducktape.exe").Length) bytes)"
+        # 1. Build ducktape.exe first so ducktape-setup embeds the freshly built binary
+        cargo build --release -p ducktape-app
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Copy-Item "$targetDir\x86_64-pc-windows-gnu\release\ducktape.exe" "$root\dist\ducktape.exe" -Force
+
+        # 2. Build self-extracting 1-click installer DuckTape-Setup.exe
+        cargo build --release -p ducktape-setup
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Copy-Item "$targetDir\x86_64-pc-windows-gnu\release\DuckTape-Setup.exe" "$root\dist\DuckTape-Setup.exe" -Force
+
+        Write-Host ("Built dist\ducktape.exe ({0:N0} bytes)" -f (Get-Item "$root\dist\ducktape.exe").Length)
+        Write-Host ("Built dist\DuckTape-Setup.exe ({0:N0} bytes)" -f (Get-Item "$root\dist\DuckTape-Setup.exe").Length)
     }
     if (-not $Release -and -not $Test) {
-        cargo build
+        cargo build --workspace
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 } finally {
     Pop-Location

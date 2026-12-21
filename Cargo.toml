@@ -7,11 +7,15 @@ members = [
     "crates/ducktape-input",
     "crates/ducktape-video",
     "crates/ducktape-app",
+    "crates/ducktape-setup",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+authors = ["AmirRnz"]
+license = "MIT"
+repository = "https://github.com/AmirRnz/ducktape"
 
 [workspace.dependencies]
 ducktape-protocol = { path = "crates/ducktape-protocol" }
@@ -33,9 +37,12 @@ lz4_flex = "0.11"
 reed-solomon-erasure = "6.0"
 windows = "0.61"
 
+[profile.dev]
+debug = 0
+
 [profile.release]
 opt-level = "s"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true

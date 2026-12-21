@@ -3,6 +3,7 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     ReadFile, WriteFile,
@@ -15,6 +16,11 @@ use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegSetValueExW,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+};
+use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::PCWSTR;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\DuckTapeIPC";
@@ -86,6 +92,7 @@ pub fn install_autostart() -> Result<String, String> {
   <Actions Context="Author">
     <Exec>
       <Command>{cmd}</Command>
+      <Arguments>--silent</Arguments>
       <WorkingDirectory>{wd}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -277,6 +284,91 @@ pub fn setup_firewall_rules() -> Result<String, String> {
         Err(format!(
             "Firewall rule needs Administrator rights (run elevated once): {err}"
         ))
+    }
+}
+
+pub fn is_running_elevated() -> bool {
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok && elev.TokenIsElevated != 0
+    }
+}
+
+pub fn run_self_elevated(args: &str, ok_msg: &str) -> Result<String, String> {
+    let exe = current_exe_path();
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let params: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+
+    unsafe {
+        ShellExecuteExW(&mut sei)
+            .map_err(|_| "UAC permission was cancelled or denied".to_string())?;
+        if !sei.hProcess.is_invalid() {
+            let _ = WaitForSingleObject(sei.hProcess, 15_000);
+            let mut code = 1u32;
+            let _ = GetExitCodeProcess(sei.hProcess, &mut code);
+            let _ = CloseHandle(sei.hProcess);
+            if code != 0 {
+                return Err("Elevated setup action failed".into());
+            }
+        }
+    }
+    Ok(ok_msg.to_string())
+}
+
+pub fn install_autostart_easy() -> Result<String, String> {
+    if is_running_elevated() {
+        install_autostart()
+    } else {
+        run_self_elevated(
+            "--install-autostart",
+            "Auto-start enabled with elevated Task Scheduler privileges!",
+        )
+        .or_else(|_| install_autostart())
+    }
+}
+
+pub fn uninstall_autostart_easy() -> Result<String, String> {
+    if is_running_elevated() {
+        uninstall_autostart()
+    } else {
+        run_self_elevated("--uninstall-autostart", "Removed DuckTape auto-start")
+            .or_else(|_| uninstall_autostart())
+    }
+}
+
+pub fn setup_firewall_easy() -> Result<String, String> {
+    if is_running_elevated() {
+        setup_firewall_rules()
+    } else {
+        run_self_elevated(
+            "--setup-firewall",
+            "Added LocalSubnet UDP/TCP firewall rules for Private & Public profiles!",
+        )
     }
 }
 

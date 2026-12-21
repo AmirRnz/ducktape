@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::os_setup::{
-    install_autostart, is_autostart_enabled, send_ipc_command, setup_firewall_rules,
-    uninstall_autostart,
+    install_autostart_easy, is_autostart_enabled, send_ipc_command, setup_firewall_easy,
+    uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
 use ducktape_protocol::MonitorEdge;
@@ -819,16 +819,16 @@ fn handle_click(st: &mut SettingsUiState, x: f32, y: f32) {
         }
         BTN_AUTOSTART => {
             let r = if st.autostart_on {
-                uninstall_autostart()
+                uninstall_autostart_easy()
             } else {
-                install_autostart()
+                install_autostart_easy()
             };
             st.autostart_on = is_autostart_enabled();
             st.cfg.auto_start = st.autostart_on;
             st.toast = r.unwrap_or_else(|e| e);
         }
         BTN_FIREWALL => {
-            st.toast = setup_firewall_rules().unwrap_or_else(|e| e);
+            st.toast = setup_firewall_easy().unwrap_or_else(|e| e);
         }
         BTN_INSTALL_VDD => {
             if let Ok(exe) = std::env::current_exe()

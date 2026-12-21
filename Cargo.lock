@@ -195,6 +195,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ducktape-setup"
+version = "0.1.0"
+dependencies = [
+ "lz4_flex",
+ "sha2",
+ "windows",
+]
+
+[[package]]
 name = "ducktape-video"
 version = "0.1.0"
 dependencies = [

@@ -44,7 +44,10 @@ fn main() {
                 attach_cli_console();
                 match install_autostart() {
                     Ok(m) => println!("OK: {m}"),
-                    Err(e) => eprintln!("ERR: {e}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
                 }
                 return;
             }
@@ -52,7 +55,10 @@ fn main() {
                 attach_cli_console();
                 match uninstall_autostart() {
                     Ok(m) => println!("OK: {m}"),
-                    Err(e) => eprintln!("ERR: {e}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
                 }
                 return;
             }
@@ -60,7 +66,10 @@ fn main() {
                 attach_cli_console();
                 match setup_firewall_rules() {
                     Ok(m) => println!("OK: {m}"),
-                    Err(e) => eprintln!("ERR: {e}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
                 }
                 return;
             }
@@ -85,6 +94,7 @@ fn main() {
                 let mut cfg = AppConfig::load_or_create();
                 cfg.role = "pc_host".into();
                 let _ = cfg.save();
+                maybe_open_first_run_settings(&cfg, &args);
                 let state = SharedTelemetry::new(cfg);
                 tray::run_tray_daemon(state);
                 return;
@@ -93,6 +103,7 @@ fn main() {
                 let mut cfg = AppConfig::load_or_create();
                 cfg.role = "laptop_client".into();
                 let _ = cfg.save();
+                maybe_open_first_run_settings(&cfg, &args);
                 let state = SharedTelemetry::new(cfg);
                 tray::run_tray_daemon(state);
                 return;
@@ -121,6 +132,14 @@ fn main() {
     }
 
     let cfg = AppConfig::load_or_create();
+    maybe_open_first_run_settings(&cfg, &args);
     let state = SharedTelemetry::new(cfg);
     tray::run_tray_daemon(state);
+}
+
+fn maybe_open_first_run_settings(cfg: &AppConfig, args: &[String]) {
+    let silent = args.iter().any(|a| a == "--silent");
+    if !silent && cfg.paired_peers.is_empty() && let Ok(exe) = env::current_exe() {
+        let _ = std::process::Command::new(exe).arg("--settings").spawn();
+    }
 }
