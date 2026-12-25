@@ -91,12 +91,109 @@ pub fn recv_encrypted(
     ControlMsg::decode(&plain).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
 }
 
+/// Non-blocking / timeout-safe framed reader that preserves partial header and body bytes
+/// across `WouldBlock` / `TimedOut` boundaries so heartbeats never corrupt framing.
+pub struct FramedControlReader {
+    hdr_buf: [u8; 4],
+    hdr_read: usize,
+    body: Vec<u8>,
+    body_read: usize,
+}
+
+impl Default for FramedControlReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramedControlReader {
+    pub fn new() -> Self {
+        Self {
+            hdr_buf: [0u8; 4],
+            hdr_read: 0,
+            body: Vec::new(),
+            body_read: 0,
+        }
+    }
+
+    pub fn try_read_encrypted<R: Read>(
+        &mut self,
+        stream: &mut R,
+        cipher: &mut SessionCipher,
+    ) -> io::Result<Option<ControlMsg>> {
+        while self.hdr_read < 4 {
+            match stream.read(&mut self.hdr_buf[self.hdr_read..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "control stream closed",
+                    ));
+                }
+                Ok(n) => self.hdr_read += n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        if self.body.is_empty() {
+            let len = u32::from_le_bytes(self.hdr_buf) as usize;
+            if len == 0 || len > MAX_CONTROL_FRAME {
+                self.hdr_read = 0;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid control frame length: {len}"),
+                ));
+            }
+            self.body.resize(len, 0);
+            self.body_read = 0;
+        }
+
+        while self.body_read < self.body.len() {
+            match stream.read(&mut self.body[self.body_read..]) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "control stream closed mid-frame",
+                    ));
+                }
+                Ok(n) => self.body_read += n,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+
+        self.hdr_read = 0;
+        self.body_read = 0;
+        let sealed = std::mem::take(&mut self.body);
+        let plain = cipher
+            .open_vec(b"dt-ctrl", &sealed)
+            .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?;
+        let msg = ControlMsg::decode(&plain)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        Ok(Some(msg))
+    }
+}
+
 pub fn exchange_hello(
     stream: &mut TcpStream,
     identity: &IdentityKeypair,
     local: &LocalCaps,
     initiator: bool,
 ) -> io::Result<PeerHandshakeInfo> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(1500)));
     let hello = ControlMsg::Hello {
         version: PROTO_VERSION,
         role: local.role,
@@ -450,4 +547,94 @@ where
     let cipher =
         SessionCipher::from_shared_secrets(identity, &peer.static_pub, &eph, &peer_eph, false);
     Ok((peer, cipher))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ducktape_crypto::{EphemeralKeypair, IdentityKeypair};
+
+    struct ChunkedWouldBlockReader {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+        pause_every_other: bool,
+        toggle: bool,
+    }
+
+    impl Read for ChunkedWouldBlockReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.pause_every_other {
+                self.toggle = !self.toggle;
+                if self.toggle && self.pos < self.data.len() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "simulated timeout"));
+                }
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let take = (self.data.len() - self.pos).min(self.step).min(buf.len());
+            buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+            self.pos += take;
+            Ok(take)
+        }
+    }
+
+    #[test]
+    fn framed_control_reader_reassembles_across_timeouts() {
+        let a_id = IdentityKeypair::generate();
+        let b_id = IdentityKeypair::generate();
+        let a_eph = EphemeralKeypair::generate();
+        let b_eph = EphemeralKeypair::generate();
+        let mut tx = SessionCipher::from_shared_secrets(
+            &a_id,
+            &b_id.public_bytes(),
+            &a_eph,
+            &b_eph.public,
+            true,
+        );
+        let mut rx = SessionCipher::from_shared_secrets(
+            &b_id,
+            &a_id.public_bytes(),
+            &b_eph,
+            &a_eph.public,
+            false,
+        );
+
+        let msgs = [
+            ControlMsg::Ping { ts_us: 123_456 },
+            ControlMsg::DisplayWake {
+                width: 1920,
+                height: 1080,
+                seamless_window: false,
+                title: "Virtual Display".into(),
+            },
+            ControlMsg::ClipboardText {
+                seq: 7,
+                text: "persistent reconnect test".into(),
+            },
+        ];
+        let mut wire = Vec::new();
+        for m in &msgs {
+            let sealed = tx.seal_vec(b"dt-ctrl", &m.encode());
+            wire.extend_from_slice(&(sealed.len() as u32).to_le_bytes());
+            wire.extend_from_slice(&sealed);
+        }
+
+        let mut reader = ChunkedWouldBlockReader {
+            data: wire,
+            pos: 0,
+            step: 3,
+            pause_every_other: true,
+            toggle: false,
+        };
+        let mut framed = FramedControlReader::new();
+        let mut decoded = Vec::new();
+        while decoded.len() < msgs.len() {
+            if let Some(m) = framed.try_read_encrypted(&mut reader, &mut rx).unwrap() {
+                decoded.push(m);
+            }
+        }
+        assert_eq!(decoded, msgs);
+    }
 }

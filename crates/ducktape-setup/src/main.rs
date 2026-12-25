@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -109,6 +109,7 @@ struct InstallConfig {
     write_registry: bool,
     copy_uninstaller: bool,
     launch_after: bool,
+    silent_launch: bool,
     stop_running: bool,
 }
 
@@ -125,6 +126,7 @@ impl InstallConfig {
             write_registry: true,
             copy_uninstaller: true,
             launch_after: true,
+            silent_launch: false,
             stop_running: true,
         }
     }
@@ -322,7 +324,7 @@ fn write_uninstall_registry(
         };
 
         set_sz("DisplayName", "DuckTape (Software KVM & Virtual Display)");
-        set_sz("DisplayVersion", "0.1.0");
+        set_sz("DisplayVersion", "0.2.0");
         set_sz("Publisher", "AmirRnz");
         set_sz("URLInfoAbout", "https://github.com/AmirRnz/ducktape");
         set_sz("DisplayIcon", &exe.to_string_lossy());
@@ -466,18 +468,39 @@ fn install_with_payload(
     }
 
     if cfg.is_server && cfg.install_vdd {
-        on_progress(94, "Launching Virtual Display Driver setup...");
-        let _ = Command::new("powershell.exe")
-            .creation_flags(0x0000_0010)
-            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(scripts_dir.join("install-vdd.ps1"))
-            .spawn();
+        on_progress(94, "Installing Virtual Display Driver...");
+        match Command::new(&exe)
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg("--install-vdd")
+            .output()
+        {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                warnings.push(if err.is_empty() {
+                    "Virtual Display Driver setup returned non-zero status.".into()
+                } else {
+                    format!("Virtual Display Driver warning: {err}")
+                });
+            }
+            Err(e) => warnings.push(format!("Could not install Virtual Display Driver: {e}")),
+        }
     }
 
     if cfg.launch_after {
         on_progress(98, "Starting DuckTape...");
         let role_arg = if cfg.is_server { "--server" } else { "--client" };
-        if let Err(e) = Command::new(&exe).arg(role_arg).spawn() {
+        let mut cmd = Command::new(&exe);
+        cmd.arg(role_arg);
+        if cfg.silent_launch {
+            cmd.arg("--silent");
+        }
+        // Detach stdio so calling scripts (e.g. Start-Process -Wait) do not block on daemon pipes.
+        cmd.creation_flags(0x0000_0008)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if let Err(e) = cmd.spawn() {
             warnings.push(format!("Could not launch DuckTape automatically: {e}"));
         }
     }
@@ -820,7 +843,7 @@ fn render_setup_ui(st: &mut SetupUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            "v0.1.0  ·  MIT Open Source  ·  Windows x64",
+            "v0.2.0  ·  MIT Open Source  ·  Windows x64",
             D2D_RECT_F {
                 left: 90.0,
                 top: 46.0,
@@ -1370,7 +1393,7 @@ fn run_gui_installer(smoke_mode: bool) -> Result<(), String> {
             opt_firewall: true,
             opt_autostart: true,
             opt_shortcuts: true,
-            opt_vdd: false,
+            opt_vdd: true,
             opt_wifi: false,
             installing: false,
             progress_pct: 0,
@@ -1867,6 +1890,7 @@ fn main() {
     if has_flag(&args, "--silent") {
         attach_cli_console();
         let mut cfg = InstallConfig::interactive_default();
+        cfg.silent_launch = true;
         if let Some(dir) = parse_arg_value(&args, "--install-dir") {
             cfg.install_dir = PathBuf::from(dir);
             cfg.copy_uninstaller = false;
@@ -1889,6 +1913,9 @@ fn main() {
         }
         if has_flag(&args, "--no-registry") {
             cfg.write_registry = false;
+        }
+        if has_flag(&args, "--install-vdd") {
+            cfg.install_vdd = true;
         }
         let mut prog = |pct: u8, msg: &str| {
             println!("[{pct:3}%] {msg}");
@@ -1960,6 +1987,7 @@ mod tests {
             write_registry: false,
             copy_uninstaller: false,
             launch_after: false,
+            silent_launch: false,
             stop_running: false,
         };
 

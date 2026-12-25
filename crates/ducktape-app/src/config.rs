@@ -8,6 +8,18 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn default_true() -> bool {
+    true
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PairedPeer {
@@ -15,6 +27,10 @@ pub struct PairedPeer {
     pub hostname: String,
     pub static_pub_hex: String,
     pub last_ip: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    #[serde(default)]
+    pub last_connected_ts: u64,
 }
 
 impl PairedPeer {
@@ -58,6 +74,8 @@ pub struct AppConfig {
     pub preferred_virtual_monitor: String,
     pub peer_ip_override: String,
     pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
     pub paired_peers: Vec<PairedPeer>,
 }
 
@@ -108,6 +126,7 @@ impl AppConfig {
             preferred_virtual_monitor: String::new(),
             peer_ip_override: String::new(),
             auto_start: false,
+            auto_connect: true,
             paired_peers: Vec::new(),
         };
         let _ = cfg.save();
@@ -123,6 +142,18 @@ impl AppConfig {
         fs::write(&tmp, data).map_err(|e| format!("write tmp config: {e}"))?;
         fs::rename(&tmp, &path).map_err(|e| format!("rename config: {e}"))?;
         Ok(())
+    }
+
+    /// Save settings while preserving any peers newly persisted on disk by the daemon.
+    pub fn save_preserving_peers(&self) -> Result<(), String> {
+        let mut merged = self.clone();
+        if let Ok(raw) = fs::read_to_string(Self::config_path())
+            && let Ok(disk) = toml::from_str::<Self>(&raw)
+            && !disk.paired_peers.is_empty()
+        {
+            merged.paired_peers = disk.paired_peers;
+        }
+        merged.save()
     }
 
     pub fn identity(&self) -> IdentityKeypair {
@@ -159,6 +190,7 @@ impl AppConfig {
         let did_hex = encode_hex(&device_id);
         let pub_hex = encode_hex(&static_pub);
         let ip_str = ip.map(|i| i.to_string());
+        let now = unix_now_secs();
         if let Some(existing) = self
             .paired_peers
             .iter_mut()
@@ -166,6 +198,7 @@ impl AppConfig {
         {
             existing.hostname = hostname;
             existing.static_pub_hex = pub_hex;
+            existing.last_connected_ts = now;
             if ip_str.is_some() {
                 existing.last_ip = ip_str;
             }
@@ -175,8 +208,17 @@ impl AppConfig {
                 hostname,
                 static_pub_hex: pub_hex,
                 last_ip: ip_str,
+                auto_connect: true,
+                last_connected_ts: now,
             });
         }
+    }
+
+    pub fn remove_peer(&mut self, device_id_hex: &str) -> bool {
+        let before = self.paired_peers.len();
+        self.paired_peers
+            .retain(|p| !p.device_id_hex.eq_ignore_ascii_case(device_id_hex));
+        self.paired_peers.len() != before
     }
 
     pub fn primary_peer(&self) -> Option<&PairedPeer> {

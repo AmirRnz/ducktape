@@ -26,9 +26,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    MSG, PeekMessageW, PM_REMOVE, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_APP, WM_ERASEBKGND, WM_PAINT, WNDCLASSW,
-    WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    HWND_NOTOPMOST, HWND_TOPMOST, MSG, PeekMessageW, PM_REMOVE, RegisterClassW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindow,
+    TranslateMessage, WM_APP, WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 use windows::core::{Interface, PCWSTR};
 
@@ -57,6 +58,7 @@ pub struct ProjectionViewer {
     device: Option<ID3D11Device>,
     context: Option<ID3D11DeviceContext>,
     swap_chain: Option<IDXGISwapChain>,
+    swap_flags: u32,
     staging_bgra: Option<ID3D11Texture2D>,
     rtv: Option<ID3D11RenderTargetView>,
     visible: bool,
@@ -107,6 +109,7 @@ impl ProjectionViewer {
             device: None,
             context: None,
             swap_chain: None,
+            swap_flags: 0,
             staging_bgra: None,
             rtv: None,
             visible: false,
@@ -218,6 +221,7 @@ impl ProjectionViewer {
                     self.device = Some(device);
                     self.context = Some(context);
                     self.swap_chain = Some(swap_chain);
+                    self.swap_flags = flags;
                     self.tex_w = 0;
                     self.tex_h = 0;
                     return;
@@ -242,7 +246,34 @@ impl ProjectionViewer {
         }
         self.visible = show;
         unsafe {
-            let _ = ShowWindow(self.hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            if show {
+                let z = if self.borderless {
+                    HWND_TOPMOST
+                } else {
+                    HWND_NOTOPMOST
+                };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(z),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
         }
     }
 
@@ -401,12 +432,25 @@ impl ProjectionViewer {
             self.staging_bgra = tex;
             self.tex_w = w;
             self.tex_h = h;
-            let _ = unsafe { sc.ResizeBuffers(0, u32::from(w), u32::from(h), DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)) };
+            let _ = unsafe {
+                sc.ResizeBuffers(
+                    0,
+                    u32::from(w),
+                    u32::from(h),
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(self.swap_flags as i32),
+                )
+            };
         }
 
         let staging = self.staging_bgra.as_ref().ok_or("missing staging")?;
         unsafe {
             let backbuf: ID3D11Texture2D = sc.GetBuffer(0).map_err(|e| format!("GetBuffer: {e}"))?;
+            let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
+            backbuf.GetDesc(&mut bb_desc);
+            if bb_desc.Width != u32::from(w) || bb_desc.Height != u32::from(h) {
+                return Err("swapchain backbuffer size mismatch".into());
+            }
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context
                 .Map(staging, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))

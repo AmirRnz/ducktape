@@ -45,9 +45,10 @@ pub fn packetize_with_fec(
         return Vec::new();
     }
     let data_chunks = payload.len().div_ceil(VIDEO_SHARD_PAYLOAD);
-    // Cap RS total shards <= 200 to stay well within GF(2^8) limits (255); for very huge keyframes skip RS or stripe.
-    let parity_chunks = if data_chunks >= 3 && fec_percent > 0 && data_chunks <= 160 {
-        ((data_chunks * usize::from(fec_percent)).div_ceil(100)).clamp(1, 32)
+    // Cap RS total shards <= 254 to stay within GF(2^8) limit (255).
+    let parity_chunks = if data_chunks >= 3 && fec_percent > 0 && data_chunks <= 200 {
+        ((data_chunks * usize::from(fec_percent)).div_ceil(100))
+            .clamp(1, (254 - data_chunks).min(40))
     } else {
         0
     };
@@ -161,9 +162,11 @@ impl VideoSender {
             return Ok(0);
         }
 
-        // Pace bursts over ~1-1.5ms when sending many shards so old router Wi-Fi queues don't drop.
-        let pace_us = if total > 8 {
-            (1500 / total as u64).clamp(40, 250)
+        // Pace larger frames over Wi-Fi so router queues don't drop keyframe bursts.
+        let pace_us = if total > 24 {
+            350
+        } else if total > 8 {
+            (2000 / total as u64).clamp(60, 250)
         } else {
             0
         };
@@ -177,7 +180,7 @@ impl VideoSender {
                 self.sock.send_to(&self.sealed_buf[..sn], self.peer_addr)?;
                 bytes_sent += sn;
             }
-            if pace_us > 0 && idx + 1 < total && (idx % 2 == 1) {
+            if pace_us > 0 && idx + 1 < total {
                 sleep_precise_us(self.timer.as_ref(), pace_us);
             }
         }
@@ -281,8 +284,9 @@ impl VideoAssembler {
             asm.received_count += 1;
         }
 
-        // Expire stale assembly if >120ms without finishing
-        if asm.started_at.elapsed() > Duration::from_millis(120) && asm.received_count < data_n {
+        // Expire stale assembly if >450ms without finishing
+        if asm.started_at.elapsed() > Duration::from_millis(450) && asm.received_count < data_n {
+            self.dropped_frames = self.dropped_frames.saturating_add(1);
             self.current = None;
             return None;
         }
@@ -332,8 +336,21 @@ impl VideoAssembler {
 
 pub fn run_video_receiver<F>(
     bind_port: u16,
+    cipher: SessionCipher,
+    stop: Arc<AtomicBool>,
+    on_frame: F,
+) -> io::Result<()>
+where
+    F: FnMut(DecodedVideoFrame),
+{
+    run_video_receiver_with_drops(bind_port, cipher, stop, None, on_frame)
+}
+
+pub fn run_video_receiver_with_drops<F>(
+    bind_port: u16,
     mut cipher: SessionCipher,
     stop: Arc<AtomicBool>,
+    drop_flag: Option<Arc<AtomicBool>>,
     mut on_frame: F,
 ) -> io::Result<()>
 where
@@ -344,16 +361,23 @@ where
     tune_udp_socket(&sock, 256 * 1024, 2 * 1024 * 1024, None, Some(100))?;
 
     let mut asm = VideoAssembler::new();
+    let mut last_dropped = 0u32;
     let mut rx_buf = vec![0u8; MAX_UDP_PAYLOAD + 128];
     let mut plain = vec![0u8; MAX_UDP_PAYLOAD + 64];
 
     while !stop.load(Ordering::Acquire) {
         match sock.recv_from(&mut rx_buf) {
             Ok((n, _)) => {
-                if let Ok(pn) = cipher.open_packet(b"dt-vid", &rx_buf[..n], &mut plain)
-                    && let Some(frame) = asm.push_chunk(&plain[..pn])
-                {
-                    on_frame(frame);
+                if let Ok(pn) = cipher.open_packet(b"dt-vid", &rx_buf[..n], &mut plain) {
+                    if let Some(frame) = asm.push_chunk(&plain[..pn]) {
+                        on_frame(frame);
+                    }
+                    if asm.dropped_frames > last_dropped {
+                        last_dropped = asm.dropped_frames;
+                        if let Some(df) = &drop_flag {
+                            df.store(true, Ordering::Release);
+                        }
+                    }
                 }
             }
             Err(e)

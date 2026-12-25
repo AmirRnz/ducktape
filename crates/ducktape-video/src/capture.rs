@@ -64,6 +64,7 @@ pub struct DdaCapturer {
     meta_buf: Vec<u8>,
     pointer_buf: Vec<u8>,
     cpu_buf: Vec<u8>,
+    first_frame_sent: bool,
 }
 
 impl DdaCapturer {
@@ -113,6 +114,7 @@ impl DdaCapturer {
                             meta_buf: vec![0u8; 8192],
                             pointer_buf: vec![0u8; 16384],
                             cpu_buf: vec![0u8; usize::from(w) * usize::from(h) * 4],
+                            first_frame_sent: false,
                         };
                         cap.recreate_duplication()?;
                         return Ok(cap);
@@ -125,6 +127,7 @@ impl DdaCapturer {
 
     fn recreate_duplication(&mut self) -> Result<(), String> {
         self.dupl = None;
+        self.first_frame_sent = false;
         unsafe {
             let dupl = self
                 .output1
@@ -223,8 +226,11 @@ impl DdaCapturer {
         let cy = frame_info.PointerPosition.Position.y;
         let cvis = frame_info.PointerPosition.Visible.as_bool();
 
-        // CRITICAL: Filter out pointer-only ticks (LastPresentTime == 0 && TotalMetadataBufferSize == 0)
-        if frame_info.LastPresentTime == 0 && frame_info.TotalMetadataBufferSize == 0 {
+        // Filter out pointer-only ticks only after the first full frame of a new duplication has been delivered.
+        if self.first_frame_sent
+            && frame_info.LastPresentTime == 0
+            && frame_info.TotalMetadataBufferSize == 0
+        {
             return Ok(CapturedOutput::CursorOnly {
                 x: cx,
                 y: cy,
@@ -332,6 +338,8 @@ impl DdaCapturer {
             }
         }
 
+        self.first_frame_sent = true;
+
         Ok(CapturedOutput::Frame {
             width: self.width,
             height: self.height,
@@ -348,6 +356,14 @@ impl DdaCapturer {
             cursor_visible: cvis,
             cursor_shape,
         })
+    }
+
+    pub fn last_frame_bgra(&self) -> Option<&[u8]> {
+        if self.first_frame_sent && !self.cpu_buf.is_empty() {
+            Some(&self.cpu_buf)
+        } else {
+            None
+        }
     }
 }
 

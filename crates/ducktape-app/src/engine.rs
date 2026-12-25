@@ -1,21 +1,22 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, encode_hex};
+use crate::os_setup::log_event;
 use ducktape_crypto::SessionCipher;
-use ducktape_input::capture::{
-    CaptureActionSignal, CaptureLayout, spawn_capture_thread,
-};
+use ducktape_input::capture::{CaptureActionSignal, CaptureLayout, spawn_capture_thread};
 use ducktape_input::clipboard::{ClipboardOutgoing, spawn_clipboard_thread};
 use ducktape_input::inject::InputInjector;
 use ducktape_input::wifi::WifiLatencyGuard;
 use ducktape_net::control::{
-    LocalCaps, PeerHandshakeInfo, auth_session_initiator, auth_session_responder,
-    pair_as_initiator, pair_as_responder, recv_encrypted, send_encrypted,
+    FramedControlReader, LocalCaps, PeerHandshakeInfo, auth_session_initiator,
+    auth_session_responder, pair_as_initiator, pair_as_responder, send_encrypted,
 };
 use ducktape_net::discovery::{DiscoveryEngine, IpChangeNotifier};
 use ducktape_net::input_transport::{
     CapturedInputEvent, InjectCommand, InputSenderConfig, run_input_receiver, run_input_sender,
 };
 use ducktape_net::socket_opts::{opt_out_win11_timer_throttling, tune_tcp_stream};
-use ducktape_net::video_transport::{DecodedVideoFrame, VideoSender, run_video_receiver};
+use ducktape_net::video_transport::{
+    DecodedVideoFrame, VideoSender, run_video_receiver_with_drops,
+};
 use ducktape_protocol::{ControlMsg, DeviceRole, VIDEO_FLAG_KEYFRAME, VideoCodec};
 use ducktape_video::capture::{CapturedOutput, DdaCapturer, WindowFallbackCapturer};
 use ducktape_video::ducktile::{DuckTileDecoder, DuckTileEncoder, TileRect};
@@ -26,11 +27,19 @@ use ducktape_video::watcher::{
     SmartSleepWatcher, find_foreground_app_window, teleport_window_to_rect,
 };
 use ducktape_video::{CodecPreference, HybridVideoEncoder};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::RECT;
+
+#[derive(Clone, Debug)]
+pub struct OnlinePeerInfo {
+    pub device_id_hex: String,
+    pub hostname: String,
+    pub ip: String,
+}
 
 pub struct SharedTelemetry {
     pub linked: AtomicBool,
@@ -40,9 +49,16 @@ pub struct SharedTelemetry {
     pub fps: AtomicU32,
     pub peer_name: Mutex<String>,
     pub peer_ip: Mutex<String>,
+    pub connected_peer_id: Mutex<Option<String>>,
     pub active_codec: Mutex<String>,
     pub status_text: Mutex<String>,
     pub pairing_pin: Mutex<Option<String>>,
+    pub manual_target_peer: Mutex<Option<String>>,
+    pub manual_disconnect: AtomicBool,
+    pub force_disconnect_flag: AtomicBool,
+    pub request_keyframe_flag: AtomicBool,
+    pub display_wake_meta: Mutex<(bool, String)>,
+    pub discovered_peers: Mutex<Vec<OnlinePeerInfo>>,
     pub reload_flag: AtomicBool,
     pub wake_discovery_flag: AtomicBool,
     pub teleport_flag: AtomicBool,
@@ -63,9 +79,16 @@ impl SharedTelemetry {
             fps: AtomicU32::new(0),
             peer_name: Mutex::new(String::new()),
             peer_ip: Mutex::new(String::new()),
+            connected_peer_id: Mutex::new(None),
             active_codec: Mutex::new("Idle".into()),
             status_text: Mutex::new("Searching for peer...".into()),
             pairing_pin: Mutex::new(None),
+            manual_target_peer: Mutex::new(None),
+            manual_disconnect: AtomicBool::new(false),
+            force_disconnect_flag: AtomicBool::new(false),
+            request_keyframe_flag: AtomicBool::new(false),
+            display_wake_meta: Mutex::new((false, "Second Monitor".into())),
+            discovered_peers: Mutex::new(Vec::new()),
             reload_flag: AtomicBool::new(false),
             wake_discovery_flag: AtomicBool::new(false),
             teleport_flag: AtomicBool::new(false),
@@ -80,6 +103,12 @@ impl SharedTelemetry {
         let linked = self.linked.load(Ordering::Relaxed);
         let peer = self.peer_name.lock().map(|g| g.clone()).unwrap_or_default();
         let ip = self.peer_ip.lock().map(|g| g.clone()).unwrap_or_default();
+        let peer_id = self
+            .connected_peer_id
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_default();
         let rtt = self.rtt_us.load(Ordering::Relaxed);
         let fps = self.fps.load(Ordering::Relaxed);
         let awake = self.video_awake.load(Ordering::Relaxed);
@@ -93,17 +122,71 @@ impl SharedTelemetry {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let auto_conn = self.config.lock().map(|c| c.auto_connect).unwrap_or(true);
+        let standby = !linked && (self.manual_disconnect.load(Ordering::Relaxed) || !auto_conn);
         format!(
-            "linked={}|peer={}|ip={}|rtt_us={}|fps={}|awake={}|codec={}|status={}",
+            "linked={}|peer={}|ip={}|peer_id={}|rtt_us={}|fps={}|awake={}|codec={}|auto_connect={}|standby={}|status={}",
             u8::from(linked),
             peer,
             ip,
+            peer_id,
             rtt,
             fps,
             u8::from(awake),
             codec,
+            u8::from(auto_conn),
+            u8::from(standby),
             status
         )
+    }
+
+    /// Format known paired devices and their live reachability for Tray/Settings/CLI.
+    /// Each line: `PEER|<hex>|<hostname>|<ip>|<auto_connect:0/1>|<state:connected/online/offline>`
+    pub fn format_peers_response(&self) -> String {
+        let cfg = self.config.lock().unwrap().clone();
+        let online = self.discovered_peers.lock().unwrap().clone();
+        let conn_id = self.connected_peer_id.lock().unwrap().clone();
+        let mut peers = cfg.paired_peers.clone();
+        peers.sort_by(|a, b| {
+            let ac = conn_id.as_deref() == Some(a.device_id_hex.as_str());
+            let bc = conn_id.as_deref() == Some(b.device_id_hex.as_str());
+            bc.cmp(&ac)
+                .then_with(|| b.last_connected_ts.cmp(&a.last_connected_ts))
+        });
+        let mut lines = Vec::with_capacity(peers.len() + 1);
+        lines.push(format!("AUTO_CONNECT={}", u8::from(cfg.auto_connect)));
+        for p in peers {
+            let live = online
+                .iter()
+                .find(|o| o.device_id_hex.eq_ignore_ascii_case(&p.device_id_hex));
+            let state = if conn_id
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(&p.device_id_hex))
+            {
+                "connected"
+            } else if live.is_some() {
+                "online"
+            } else {
+                "offline"
+            };
+            let ip = live
+                .map(|l| l.ip.clone())
+                .or(p.last_ip.clone())
+                .unwrap_or_default();
+            let hostname = live
+                .map(|l| l.hostname.clone())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| p.hostname.clone());
+            lines.push(format!(
+                "PEER|{}|{}|{}|{}|{}",
+                p.device_id_hex,
+                hostname,
+                ip,
+                u8::from(p.auto_connect),
+                state
+            ));
+        }
+        lines.join("\n")
     }
 
     fn set_status(&self, s: &str) {
@@ -118,6 +201,55 @@ fn now_us() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_micros() as u64
+}
+
+fn bind_reusable_tcp_listener(port: u16) -> std::io::Result<TcpListener> {
+    let sock = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    sock.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into())?;
+    sock.listen(8)?;
+    let listener: TcpListener = sock.into();
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+fn is_peer_allowed(
+    cfg: &AppConfig,
+    manual_target: Option<&str>,
+    manual_disconnect: bool,
+    peer_did: &[u8; 16],
+    peer_spub: &[u8; 32],
+) -> bool {
+    let Some(peer) = cfg
+        .paired_peers
+        .iter()
+        .find(|p| p.device_id() == Some(*peer_did) && p.static_pub() == Some(*peer_spub))
+    else {
+        return false;
+    };
+    let did_hex = encode_hex(peer_did);
+    if let Some(target) = manual_target {
+        return target.eq_ignore_ascii_case(&did_hex);
+    }
+    if manual_disconnect {
+        return false;
+    }
+    cfg.auto_connect && peer.auto_connect
+}
+
+fn collect_cached_ips(cfg: &AppConfig) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    if let Ok(ip) = cfg.peer_ip_override.trim().parse::<Ipv4Addr>() {
+        ips.push(ip);
+    }
+    for p in &cfg.paired_peers {
+        if let Some(ip) = p.last_ipv4()
+            && !ips.contains(&ip)
+        {
+            ips.push(ip);
+        }
+    }
+    ips
 }
 
 fn local_caps(cfg: &AppConfig, h264_hw: bool) -> LocalCaps {
@@ -142,6 +274,13 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
     let gpu_caps = probe_gpu_capabilities();
     let ip_notifier = IpChangeNotifier::register();
     let ip_flag = ip_notifier.as_ref().map(|n| n.flag());
+    log_event(&format!(
+        "Engine started | GPU={} FL=0x{:x} H264_HW={} FLIP_Safe={}",
+        gpu_caps.adapter_name,
+        gpu_caps.feature_level,
+        gpu_caps.h264_hw_decode_safe,
+        gpu_caps.flip_discard_safe
+    ));
 
     while !state.stop_flag.load(Ordering::Acquire) {
         let cfg = state.config.lock().unwrap().clone();
@@ -151,27 +290,24 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
 
         state.linked.store(false, Ordering::Release);
         state.video_awake.store(false, Ordering::Release);
-        state.set_status("Listening & discovering peer...");
+        *state.connected_peer_id.lock().unwrap() = None;
+        state.set_status(if cfg.auto_connect && !state.manual_disconnect.load(Ordering::Relaxed) {
+            "Searching for paired peers..."
+        } else {
+            "Standby (Auto-Connect disabled)"
+        });
 
-        let listener = match TcpListener::bind(("0.0.0.0", cfg.control_port)) {
-            Ok(l) => {
-                let _ = l.set_nonblocking(true);
-                Some(l)
-            }
+        let listener = match bind_reusable_tcp_listener(cfg.control_port) {
+            Ok(l) => Some(l),
             Err(e) => {
+                log_event(&format!("TCP bind error on {}: {e}", cfg.control_port));
                 state.set_status(&format!("TCP port {} busy: {e}", cfg.control_port));
                 std::thread::sleep(Duration::from_secs(1));
                 continue;
             }
         };
 
-        let cached_ip = cfg
-            .peer_ip_override
-            .trim()
-            .parse::<Ipv4Addr>()
-            .ok()
-            .or_else(|| cfg.primary_peer().and_then(|p| p.last_ipv4()));
-
+        let cached_ips = collect_cached_ips(&cfg);
         let mut disc = DiscoveryEngine::new(
             cfg.discovery_port,
             role,
@@ -181,114 +317,175 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
             cfg.input_port,
             cfg.video_port,
             cfg.hostname.clone(),
-            cached_ip,
+            cached_ips,
         )
         .ok();
 
+        let loop_start = Instant::now();
         let mut last_probe = Instant::now() - Duration::from_secs(1);
         let mut last_dial = Instant::now() - Duration::from_secs(2);
+        let mut last_direct_dial = Instant::now() - Duration::from_secs(2);
         let mut session_pair: Option<(TcpStream, Ipv4Addr, PeerHandshakeInfo, SessionCipher)> = None;
 
         while !state.stop_flag.load(Ordering::Acquire)
             && !state.reload_flag.load(Ordering::Acquire)
         {
-            if (ip_flag
+            if ip_flag
                 .as_ref()
                 .is_some_and(|f| f.swap(false, Ordering::AcqRel))
-                || state.wake_discovery_flag.swap(false, Ordering::AcqRel))
-                && let Some(d) = disc.as_mut()
+                || state.wake_discovery_flag.swap(false, Ordering::AcqRel)
             {
-                d.refresh_adapters();
-                d.send_probes();
+                last_dial = Instant::now() - Duration::from_secs(5);
+                last_direct_dial = Instant::now() - Duration::from_secs(5);
+                if let Some(d) = disc.as_mut() {
+                    let snap = state.config.lock().unwrap().clone();
+                    d.set_cached_peer_ips(collect_cached_ips(&snap));
+                    d.refresh_adapters();
+                    d.send_probes();
+                }
             }
 
-            // 1. Check incoming TCP peer connection
-            if let Some(l) = &listener
-                && let Ok((mut stream, addr)) = l.accept()
-                && tune_tcp_stream(&stream).is_ok()
-            {
-                let pin_opt = state.pairing_pin.lock().unwrap().clone();
-                let auth_res = if let Some(pin) = pin_opt {
-                    pair_as_responder(&mut stream, &identity, &caps, &pin)
-                } else {
-                    let cfg_snap = state.config.lock().unwrap().clone();
-                    auth_session_responder(&mut stream, &identity, &caps, |did, spub| {
-                        cfg_snap.paired_peers.iter().any(|p| {
-                            p.device_id() == Some(*did) && p.static_pub() == Some(*spub)
+            // 1. Drain queued incoming TCP connections before any outgoing dial
+            if let Some(l) = &listener {
+                let mut accepted = 0u8;
+                while accepted < 8
+                    && let Ok((mut stream, addr)) = l.accept()
+                {
+                    accepted += 1;
+                    if tune_tcp_stream(&stream).is_err() {
+                        continue;
+                    }
+                    let pin_opt = state.pairing_pin.lock().unwrap().clone();
+                    let auth_res = if let Some(pin) = pin_opt {
+                        pair_as_responder(&mut stream, &identity, &caps, &pin)
+                    } else {
+                        let cfg_snap = state.config.lock().unwrap().clone();
+                        let target_opt = state.manual_target_peer.lock().unwrap().clone();
+                        let manual_disc = state.manual_disconnect.load(Ordering::Acquire);
+                        auth_session_responder(&mut stream, &identity, &caps, |did, spub| {
+                            is_peer_allowed(&cfg_snap, target_opt.as_deref(), manual_disc, did, spub)
                         })
-                    })
-                };
-                if let Ok((peer_info, cipher)) = auth_res {
-                    let peer_ip = match addr.ip() {
-                        IpAddr::V4(v4) => v4,
-                        _ => Ipv4Addr::LOCALHOST,
                     };
-                    session_pair = Some((stream, peer_ip, peer_info, cipher));
+                    if let Ok((peer_info, cipher)) = auth_res {
+                        let peer_ip = match addr.ip() {
+                            IpAddr::V4(v4) => v4,
+                            _ => Ipv4Addr::LOCALHOST,
+                        };
+                        session_pair = Some((stream, peer_ip, peer_info, cipher));
+                        break;
+                    }
+                }
+                if session_pair.is_some() {
                     break;
                 }
             }
 
-            // 2. Discovery probes & outgoing dial
+            // 2. Discovery probes, live online peer tracking & outgoing dial
+            let pin_opt = state.pairing_pin.lock().unwrap().clone();
+            let cfg_snap = state.config.lock().unwrap().clone();
+            let target_opt = state.manual_target_peer.lock().unwrap().clone();
+            let manual_disc = state.manual_disconnect.load(Ordering::Acquire);
+
             if let Some(d) = disc.as_mut() {
                 if last_probe.elapsed() >= Duration::from_millis(500) {
                     d.send_probes();
                     last_probe = Instant::now();
                 }
                 let peers = d.poll_once();
-                let pin_opt = state.pairing_pin.lock().unwrap().clone();
-                let cfg_snap = state.config.lock().unwrap().clone();
+                *state.discovered_peers.lock().unwrap() = peers
+                    .iter()
+                    .map(|p| OnlinePeerInfo {
+                        device_id_hex: encode_hex(&p.beacon.device_id),
+                        hostname: p.beacon.hostname.clone(),
+                        ip: p.ip.to_string(),
+                    })
+                    .collect();
 
-                // Direct manual IP override connect (for pairing/roaming when multicast blocked)
-                type DialCandidate = (Ipv4Addr, u16, Option<[u8; 32]>, [u8; 16]);
-                let mut candidate: Option<DialCandidate> = None;
+                // Update standby message cleanly when disconnected
+                if pin_opt.is_some() {
+                    state.set_status("Waiting for pairing PIN handshake...");
+                } else if target_opt.is_some() {
+                    state.set_status("Connecting to selected device...");
+                } else if manual_disc || !cfg_snap.auto_connect {
+                    let online_cnt = cfg_snap
+                        .paired_peers
+                        .iter()
+                        .filter(|tp| {
+                            peers
+                                .iter()
+                                .any(|o| tp.device_id() == Some(o.beacon.device_id))
+                        })
+                        .count();
+                    state.set_status(&format!("Standby ({online_cnt} paired online)"));
+                } else if cfg_snap.paired_peers.is_empty() {
+                    state.set_status("Unpaired — open Settings to pair");
+                } else {
+                    state.set_status("Searching for paired peers...");
+                }
+
+                // Choose highest-priority eligible discovered candidate.
+                // Enforce role-asymmetric dialing (Server dials immediately; Client waits in listen queue
+                // until staggered fallback) so peers never deadlock in simultaneous TCP open.
+                type DialCandidate = (Ipv4Addr, u16, Option<[u8; 32]>, [u8; 16], u64);
+                let mut best: Option<DialCandidate> = None;
+                let client_fallback_ms = 2400 + u64::from(identity.device_id()[0] % 5) * 350;
+                let allow_asymmetric_dial =
+                    loop_start.elapsed() >= Duration::from_millis(client_fallback_ms);
                 for p in &peers {
-                    let trusted = cfg_snap.paired_peers.iter().find(|tp| {
-                        tp.device_id() == Some(p.beacon.device_id)
-                    });
-                    if let Some(tp) = trusted {
-                        if let Some(spub) = tp.static_pub() {
-                            // Server dials immediately; client also dials on tie-break
-                            if role == DeviceRole::Server
-                                || identity.device_id() < p.beacon.device_id
-                            {
-                                candidate =
-                                    Some((p.ip, p.beacon.control_port, Some(spub), p.beacon.device_id));
-                                break;
-                            }
+                    let turn = role == DeviceRole::Server
+                        || (role == p.beacon.role && identity.device_id() < p.beacon.device_id)
+                        || target_opt.is_some()
+                        || allow_asymmetric_dial;
+                    if !turn {
+                        continue;
+                    }
+                    if pin_opt.is_some() {
+                        let is_new = cfg_snap
+                            .paired_peers
+                            .iter()
+                            .all(|tp| tp.device_id() != Some(p.beacon.device_id));
+                        if is_new || peers.len() == 1 {
+                            best = Some((p.ip, p.beacon.control_port, None, p.beacon.device_id, 0));
+                            break;
                         }
-                    } else if pin_opt.is_some()
-                        && (role == DeviceRole::Server || identity.device_id() < p.beacon.device_id)
+                    } else if let Some(tp) = cfg_snap.paired_peers.iter().find(|tp| {
+                        tp.static_pub().is_some_and(|spub| {
+                            is_peer_allowed(
+                                &cfg_snap,
+                                target_opt.as_deref(),
+                                manual_disc,
+                                &p.beacon.device_id,
+                                &spub,
+                            )
+                        })
+                    }) && let Some(spub) = tp.static_pub()
                     {
-                        candidate = Some((
-                            p.ip,
-                            p.beacon.control_port,
-                            None,
-                            p.beacon.device_id,
-                        ));
-                        break;
+                        let replace = best
+                            .as_ref()
+                            .is_none_or(|b| tp.last_connected_ts > b.4);
+                        if replace {
+                            best = Some((
+                                p.ip,
+                                p.beacon.control_port,
+                                Some(spub),
+                                p.beacon.device_id,
+                                tp.last_connected_ts,
+                            ));
+                        }
                     }
                 }
 
-                if candidate.is_none()
-                    && let Ok(manual_ip) = cfg_snap.peer_ip_override.trim().parse::<Ipv4Addr>()
-                    && (role == DeviceRole::Server || pin_opt.is_some())
-                {
-                    let spub = cfg_snap.primary_peer().and_then(|tp| tp.static_pub());
-                    if spub.is_some() || pin_opt.is_some() {
-                        candidate = Some((manual_ip, cfg_snap.control_port, spub, [0; 16]));
-                    }
-                }
-
-                if let Some((ip, port, trusted_pub, _)) = candidate
-                    && last_dial.elapsed() >= Duration::from_millis(900)
+                if let Some((ip, port, trusted_pub, _, _)) = best
+                    && last_dial.elapsed() >= Duration::from_millis(800)
                 {
                     last_dial = Instant::now();
                     let sa = SocketAddr::new(IpAddr::V4(ip), port);
-                    if let Ok(mut stream) = TcpStream::connect_timeout(&sa, Duration::from_millis(900))
+                    if let Ok(mut stream) =
+                        TcpStream::connect_timeout(&sa, Duration::from_millis(500))
+                        && tune_tcp_stream(&stream).is_ok()
                     {
-                        let _ = tune_tcp_stream(&stream);
-                        let res = if let Some(pin) = pin_opt {
-                            pair_as_initiator(&mut stream, &identity, &caps, &pin)
+                        let res = if let Some(pin) = pin_opt.as_deref() {
+                            pair_as_initiator(&mut stream, &identity, &caps, pin)
                         } else if let Some(spub) = trusted_pub {
                             auth_session_initiator(&mut stream, &identity, &caps, &spub)
                         } else {
@@ -298,6 +495,78 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
                             session_pair = Some((stream, ip, peer_info, cipher));
                             break;
                         }
+                    }
+                }
+
+                // Direct cached-IP / manual-IP dial fallback when UDP beacons are delayed or blocked
+                if session_pair.is_none()
+                    && (role == DeviceRole::Server
+                        || target_opt.is_some()
+                        || pin_opt.is_some()
+                        || allow_asymmetric_dial)
+                    && last_direct_dial.elapsed() >= Duration::from_secs(2)
+                {
+                    last_direct_dial = Instant::now();
+                    let mut direct_targets: Vec<(Ipv4Addr, Option<[u8; 32]>)> = Vec::new();
+                    if let Ok(manual_ip) = cfg_snap.peer_ip_override.trim().parse::<Ipv4Addr>() {
+                        if pin_opt.is_some() {
+                            direct_targets.push((manual_ip, None));
+                        } else if let Some(ref tid) = target_opt {
+                            if let Some(spub) = cfg_snap
+                                .paired_peers
+                                .iter()
+                                .find(|tp| tp.device_id_hex.eq_ignore_ascii_case(tid))
+                                .and_then(|tp| tp.static_pub())
+                            {
+                                direct_targets.push((manual_ip, Some(spub)));
+                            }
+                        } else if cfg_snap.auto_connect
+                            && !manual_disc
+                            && let Some(spub) = cfg_snap.primary_peer().and_then(|p| p.static_pub())
+                        {
+                            direct_targets.push((manual_ip, Some(spub)));
+                        }
+                    }
+                    if pin_opt.is_none() && (!manual_disc || target_opt.is_some()) {
+                        let mut saved = cfg_snap.paired_peers.clone();
+                        saved.sort_by_key(|a| std::cmp::Reverse(a.last_connected_ts));
+                        for tp in saved {
+                            if let Some(did) = tp.device_id()
+                                && let Some(spub) = tp.static_pub()
+                                && is_peer_allowed(
+                                    &cfg_snap,
+                                    target_opt.as_deref(),
+                                    manual_disc,
+                                    &did,
+                                    &spub,
+                                )
+                                && let Some(ip) = tp.last_ipv4()
+                            {
+                                direct_targets.push((ip, Some(spub)));
+                            }
+                        }
+                    }
+                    for (ip, trusted_pub) in direct_targets {
+                        let sa = SocketAddr::new(IpAddr::V4(ip), cfg_snap.control_port);
+                        if let Ok(mut stream) =
+                            TcpStream::connect_timeout(&sa, Duration::from_millis(450))
+                            && tune_tcp_stream(&stream).is_ok()
+                        {
+                            let res = if let Some(pin) = pin_opt.as_deref() {
+                                pair_as_initiator(&mut stream, &identity, &caps, pin)
+                            } else if let Some(spub) = trusted_pub {
+                                auth_session_initiator(&mut stream, &identity, &caps, &spub)
+                            } else {
+                                continue;
+                            };
+                            if let Ok((peer_info, cipher)) = res {
+                                session_pair = Some((stream, ip, peer_info, cipher));
+                                break;
+                            }
+                        }
+                    }
+                    if session_pair.is_some() {
+                        break;
                     }
                 }
             } else {
@@ -345,13 +614,20 @@ fn run_active_session(
 ) {
     let cfg = state.config.lock().unwrap().clone();
     let session_stop = Arc::new(AtomicBool::new(false));
+    let peer_hex = encode_hex(&peer.device_id);
 
     state.linked.store(true, Ordering::Release);
+    state.force_disconnect_flag.store(false, Ordering::Release);
+    *state.connected_peer_id.lock().unwrap() = Some(peer_hex.clone());
     *state.peer_name.lock().unwrap() = peer.hostname.clone();
     *state.peer_ip.lock().unwrap() = peer_ip.to_string();
-    state.set_status(&format!("Linked to {} ({peer_ip})", peer.hostname));
+    state.set_status(&format!("Connected to {} ({peer_ip})", peer.hostname));
+    log_event(&format!(
+        "Session connected: peer={} id={} ip={} role={:?}",
+        peer.hostname, peer_hex, peer_ip, peer.role
+    ));
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let Ok(write_stream) = stream.try_clone() else {
         return;
     };
@@ -474,7 +750,6 @@ fn run_active_session(
             .unwrap();
         worker_threads.push(in_thread);
 
-        // Host Smart-Sleep + Window Teleport video thread
         let vid_stop = Arc::clone(&session_stop);
         let vid_state = Arc::clone(&state);
         let vid_ctrl = Arc::clone(&ctrl_tx);
@@ -533,22 +808,29 @@ fn run_active_session(
             .unwrap();
         worker_threads.push(in_rx_thread);
 
-        // Client Video Receiver + Renderer
         let latest_slot: Arc<(Mutex<Option<DecodedVideoFrame>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let slot_rx = Arc::clone(&latest_slot);
         let v_rx_stop = Arc::clone(&session_stop);
+        let vid_drop_flag = Arc::new(AtomicBool::new(false));
+        let vid_drop_rx = Arc::clone(&vid_drop_flag);
         let bind_vid_port = cfg.video_port;
         let v_rx_thread = std::thread::Builder::new()
             .name("ducktape-vid-rx".into())
             .spawn(move || {
-                let _ = run_video_receiver(bind_vid_port, video_cipher, v_rx_stop, |frame| {
-                    let (lock, cv) = &*slot_rx;
-                    if let Ok(mut g) = lock.lock() {
-                        *g = Some(frame); // Always keep newest frame only (0 buffering!)
-                        cv.notify_one();
-                    }
-                });
+                let _ = run_video_receiver_with_drops(
+                    bind_vid_port,
+                    video_cipher,
+                    v_rx_stop,
+                    Some(vid_drop_rx),
+                    |frame| {
+                        let (lock, cv) = &*slot_rx;
+                        if let Ok(mut g) = lock.lock() {
+                            *g = Some(frame);
+                            cv.notify_one();
+                        }
+                    },
+                );
             })
             .unwrap();
         worker_threads.push(v_rx_thread);
@@ -565,6 +847,7 @@ fn run_active_session(
         let flip_safe = gpu_caps.flip_discard_safe;
         let disp_stop = Arc::clone(&session_stop);
         let disp_state = Arc::clone(&state);
+        let disp_ctrl = Arc::clone(&ctrl_tx);
         let disp_thread = std::thread::Builder::new()
             .name("ducktape-viewer".into())
             .spawn(move || {
@@ -572,6 +855,8 @@ fn run_active_session(
                     disp_state,
                     disp_stop,
                     wake_flag,
+                    vid_drop_flag,
+                    disp_ctrl,
                     latest_slot,
                     mon_rect,
                     flip_safe,
@@ -581,12 +866,24 @@ fn run_active_session(
         worker_threads.push(disp_thread);
     }
 
-    // Control loop
+    // Timeout-safe control loop with 5-second dead-peer watchdog
+    let mut framed = FramedControlReader::new();
     let mut last_ping = Instant::now();
+    let mut last_peer_rx = Instant::now();
+    let mut end_reason = "stream closed";
+
     while !state.stop_flag.load(Ordering::Acquire)
         && !state.reload_flag.load(Ordering::Acquire)
         && !session_stop.load(Ordering::Acquire)
     {
+        if state.force_disconnect_flag.swap(false, Ordering::AcqRel) {
+            end_reason = "manual disconnect";
+            break;
+        }
+        if last_peer_rx.elapsed() >= Duration::from_secs(5) {
+            end_reason = "peer heartbeat timeout (5s)";
+            break;
+        }
         if state.force_release_flag.swap(false, Ordering::AcqRel)
             && let Some(ch) = &capture_handle_opt
         {
@@ -597,59 +894,79 @@ fn run_active_session(
             if let Ok(mut g) = ctrl_tx.lock() {
                 let (ref mut s, ref mut c) = *g;
                 if send_encrypted(s, c, &ControlMsg::Ping { ts_us: now_us() }).is_err() {
+                    end_reason = "control ping write error";
                     break;
                 }
             }
         }
 
-        match recv_encrypted(&mut read_stream, &mut ctrl_rx_cipher) {
-            Ok(msg) => match msg {
-                ControlMsg::Ping { ts_us } => {
-                    if let Ok(mut g) = ctrl_tx.lock() {
-                        let (ref mut s, ref mut c) = *g;
-                        let _ = send_encrypted(s, c, &ControlMsg::Pong { ts_us });
+        match framed.try_read_encrypted(&mut read_stream, &mut ctrl_rx_cipher) {
+            Ok(Some(msg)) => {
+                last_peer_rx = Instant::now();
+                match msg {
+                    ControlMsg::Ping { ts_us } => {
+                        if let Ok(mut g) = ctrl_tx.lock() {
+                            let (ref mut s, ref mut c) = *g;
+                            let _ = send_encrypted(s, c, &ControlMsg::Pong { ts_us });
+                        }
                     }
-                }
-                ControlMsg::Pong { ts_us } => {
-                    let rtt = now_us().saturating_sub(ts_us) as u32;
-                    if rtt < 2_000_000 {
-                        state.rtt_us.store(rtt, Ordering::Relaxed);
+                    ControlMsg::Pong { ts_us } => {
+                        let rtt = now_us().saturating_sub(ts_us) as u32;
+                        if rtt < 2_000_000 {
+                            state.rtt_us.store(rtt, Ordering::Relaxed);
+                        }
                     }
-                }
-                ControlMsg::ClipboardText { .. } | ControlMsg::ClipboardImageLz4 { .. } => {
-                    if cfg.clipboard_sync {
-                        clip_handle.apply_remote(msg, &clip_pending);
+                    ControlMsg::ClipboardText { .. } | ControlMsg::ClipboardImageLz4 { .. } => {
+                        if cfg.clipboard_sync {
+                            clip_handle.apply_remote(msg, &clip_pending);
+                        }
                     }
-                }
-                ControlMsg::DisplayWake { .. } => {
-                    state.video_awake.store(true, Ordering::Release);
-                    if let Some(wf) = &viewer_wake_flag {
-                        wf.store(true, Ordering::Release);
+                    ControlMsg::DisplayWake {
+                        seamless_window,
+                        title,
+                        ..
+                    } => {
+                        *state.display_wake_meta.lock().unwrap() = (seamless_window, title);
+                        state.video_awake.store(true, Ordering::Release);
+                        if let Some(wf) = &viewer_wake_flag {
+                            wf.store(true, Ordering::Release);
+                        }
                     }
-                }
-                ControlMsg::DisplaySleep => {
-                    state.video_awake.store(false, Ordering::Release);
-                    if let Some(wf) = &viewer_wake_flag {
-                        wf.store(false, Ordering::Release);
+                    ControlMsg::DisplaySleep => {
+                        state.video_awake.store(false, Ordering::Release);
+                        if let Some(wf) = &viewer_wake_flag {
+                            wf.store(false, Ordering::Release);
+                        }
                     }
-                }
-                ControlMsg::RequestKeyframe => {}
-                ControlMsg::StatsFeedback { rtt_us, fps, .. } => {
-                    if rtt_us > 0 {
-                        state.rtt_us.store(rtt_us, Ordering::Relaxed);
+                    ControlMsg::RequestKeyframe => {
+                        state.request_keyframe_flag.store(true, Ordering::Release);
                     }
-                    state.fps.store(u32::from(fps), Ordering::Relaxed);
+                    ControlMsg::StatsFeedback { rtt_us, fps, .. } => {
+                        if rtt_us > 0 {
+                            state.rtt_us.store(rtt_us, Ordering::Relaxed);
+                        }
+                        state.fps.store(u32::from(fps), Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
-                _ => {}
-            },
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                continue;
             }
-            Err(_) => break,
+            Ok(None) => continue,
+            Err(e) => {
+                log_event(&format!("Control read ended ({end_reason}): {e}"));
+                end_reason = "control socket closed";
+                break;
+            }
         }
+    }
+
+    log_event(&format!(
+        "Session disconnected: peer={} reason={}",
+        peer.hostname, end_reason
+    ));
+
+    // Only clear manual_target_peer once session actually ran & ended, unless user is switching
+    if end_reason != "manual disconnect" {
+        *state.manual_target_peer.lock().unwrap() = None;
     }
 
     session_stop.store(true, Ordering::Release);
@@ -665,6 +982,7 @@ fn run_active_session(
     state.linked.store(false, Ordering::Release);
     state.video_awake.store(false, Ordering::Release);
     state.fps.store(0, Ordering::Relaxed);
+    *state.connected_peer_id.lock().unwrap() = None;
     *state.active_codec.lock().unwrap() = "Idle".into();
 }
 
@@ -676,7 +994,7 @@ fn run_host_video_loop(
     shared_cap: Arc<ducktape_input::capture::SharedCaptureState>,
     video_cipher: SessionCipher,
     peer_vid_addr: SocketAddr,
-    virtual_rect: Option<RECT>,
+    mut virtual_rect: Option<RECT>,
     client_h264_hw: bool,
 ) {
     let Ok(mut sender) = VideoSender::connect(0, peer_vid_addr, video_cipher) else {
@@ -685,15 +1003,36 @@ fn run_host_video_loop(
     let mut watcher = virtual_rect.map(SmartSleepWatcher::new);
     let mut dda: Option<DdaCapturer> = None;
     let mut hybrid: Option<HybridVideoEncoder> = None;
+    let mut last_vdd_probe = Instant::now();
 
     // Zero-driver fallback window stream state
     let mut fallback_win: Option<(WindowFallbackCapturer, DuckTileEncoder, String)> = None;
     let mut was_awake = false;
+    let mut pending_kf = false;
     let mut fps_count = 0u32;
     let mut fps_timer = Instant::now();
 
     while !stop.load(Ordering::Acquire) {
         let cfg_snap = state.config.lock().unwrap().clone();
+        let force_kf = state.request_keyframe_flag.swap(false, Ordering::AcqRel);
+
+        if virtual_rect.is_none() && last_vdd_probe.elapsed() >= Duration::from_secs(3) {
+            last_vdd_probe = Instant::now();
+            let (_, vmon) = pick_primary_and_virtual(Some(cfg_snap.preferred_virtual_monitor.as_str()));
+            if let Some(m) = vmon {
+                log_event(&format!(
+                    "Detected newly attached virtual display: {} ({}x{})",
+                    m.device_string, m.width, m.height
+                ));
+                virtual_rect = Some(m.rect);
+                watcher = Some(SmartSleepWatcher::new(m.rect));
+                shared_cap.vdd_left.store(m.rect.left, Ordering::Release);
+                shared_cap.vdd_top.store(m.rect.top, Ordering::Release);
+                shared_cap.vdd_right.store(m.rect.right, Ordering::Release);
+                shared_cap.vdd_bottom.store(m.rect.bottom, Ordering::Release);
+                shared_cap.vdd_present.store(true, Ordering::Release);
+            }
+        }
 
         if state.teleport_flag.swap(false, Ordering::AcqRel) {
             if let Some(vr) = virtual_rect {
@@ -728,12 +1067,21 @@ fn run_host_video_loop(
                     );
                 }
             }
+            if force_kf {
+                tenc.invalidate();
+            }
             match wcap.capture() {
                 Ok((w, h, bgra)) => {
                     tenc.resize(w, h);
                     let dirty = [TileRect { x: 0, y: 0, w, h }];
-                    let (codec, payload) =
-                        tenc.encode_frame(&bgra, usize::from(w) * 4, &[], &dirty, false, false);
+                    let (codec, payload) = tenc.encode_frame(
+                        &bgra,
+                        usize::from(w) * 4,
+                        &[],
+                        &dirty,
+                        force_kf,
+                        false,
+                    );
                     if !payload.is_empty() {
                         let _ = sender.send_frame(
                             1,
@@ -783,37 +1131,45 @@ fn run_host_video_loop(
                 .store(!awake_now, Ordering::Release);
         }
 
+        let mut woke_this_tick = false;
         if awake_now != was_awake {
             was_awake = awake_now;
             state.video_awake.store(awake_now, Ordering::Release);
             if awake_now {
-                if let Some(vr) = virtual_rect
-                    && let Ok(cap) = DdaCapturer::for_monitor_rect(vr)
-                {
-                    let w = cap.width;
-                    let h = cap.height;
-                    let enc = HybridVideoEncoder::new(
-                        Some((&cap.device, &cap.context)),
-                        w,
-                        h,
-                        cfg_snap.codec_mode,
-                        client_h264_hw,
-                        i64::from(cfg_snap.target_bitrate_mbps.max(2)) * 1_000_000,
-                    );
-                    dda = Some(cap);
-                    hybrid = Some(enc);
-                    if let Ok(mut g) = ctrl_tx.lock() {
-                        let (ref mut s, ref mut c) = *g;
-                        let _ = send_encrypted(
-                            s,
-                            c,
-                            &ControlMsg::DisplayWake {
-                                width: w,
-                                height: h,
-                                seamless_window: false,
-                                title: wake_title,
-                            },
-                        );
+                woke_this_tick = true;
+                if let Some(vr) = virtual_rect {
+                    match DdaCapturer::for_monitor_rect(vr) {
+                        Ok(cap) => {
+                            let w = cap.width;
+                            let h = cap.height;
+                            let enc = HybridVideoEncoder::new(
+                                Some((&cap.device, &cap.context)),
+                                w,
+                                h,
+                                cfg_snap.codec_mode,
+                                client_h264_hw,
+                                i64::from(cfg_snap.target_bitrate_mbps.max(2)) * 1_000_000,
+                            );
+                            dda = Some(cap);
+                            hybrid = Some(enc);
+                            log_event(&format!("Virtual display woke ({w}x{h})"));
+                            if let Ok(mut g) = ctrl_tx.lock() {
+                                let (ref mut s, ref mut c) = *g;
+                                let _ = send_encrypted(
+                                    s,
+                                    c,
+                                    &ControlMsg::DisplayWake {
+                                        width: w,
+                                        height: h,
+                                        seamless_window: false,
+                                        title: wake_title,
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            log_event(&format!("DdaCapturer init failed for virtual display: {e}"));
+                        }
                     }
                 }
             } else {
@@ -821,6 +1177,7 @@ fn run_host_video_loop(
                 hybrid = None;
                 state.fps.store(0, Ordering::Relaxed);
                 *state.active_codec.lock().unwrap() = "Sleeping (0%)".into();
+                log_event("Virtual display went to sleep (0% load)");
                 if let Ok(mut g) = ctrl_tx.lock() {
                     let (ref mut s, ref mut c) = *g;
                     let _ = send_encrypted(s, c, &ControlMsg::DisplaySleep);
@@ -834,10 +1191,41 @@ fn run_host_video_loop(
         }
 
         if let (Some(cap), Some(enc)) = (dda.as_mut(), hybrid.as_mut()) {
-            let need_cpu = cfg_snap.codec_mode != CodecPreference::H264Prefer || !enc.has_amf();
-            match cap.capture_next(16, need_cpu) {
-                Ok(CapturedOutput::Timeout) => {}
-                Ok(CapturedOutput::CursorOnly { .. }) => {}
+            if woke_this_tick || force_kf {
+                pending_kf = true;
+            }
+            if force_kf {
+                enc.invalidate_keyframe();
+            }
+            let need_cpu =
+                pending_kf || cfg_snap.codec_mode != CodecPreference::H264Prefer || !enc.has_amf();
+            let mut emit_frame = |frame: ducktape_video::EncodedFrame,
+                                  w: u16,
+                                  h: u16,
+                                  cx: i16,
+                                  cy: i16| {
+                let label = match frame.codec {
+                    VideoCodec::DuckTileLossless => "DuckTile 4:4:4",
+                    VideoCodec::DuckTileMotion => "DuckTile Motion",
+                    VideoCodec::H264AnnexB => "AMF H.264 HW",
+                };
+                *state.active_codec.lock().unwrap() = label.into();
+                let _ = sender.send_frame(
+                    frame.tile_gen,
+                    frame.codec,
+                    frame.flags,
+                    w,
+                    h,
+                    cx,
+                    cy,
+                    &frame.payload,
+                    cfg_snap.fec_percent,
+                );
+                fps_count += 1;
+            };
+            let kf_cursor = match cap.capture_next(16, need_cpu) {
+                Ok(CapturedOutput::Timeout) => Some((0i16, 0i16)),
+                Ok(CapturedOutput::CursorOnly { x, y, .. }) => Some((x as i16, y as i16)),
                 Ok(CapturedOutput::Frame {
                     width,
                     height,
@@ -854,31 +1242,27 @@ fn run_host_video_loop(
                         gpu_texture.as_ref(),
                         &moves,
                         &dirty,
-                        false,
+                        pending_kf,
                         true,
                     ) {
-                        let label = match frame.codec {
-                            VideoCodec::DuckTileLossless => "DuckTile 4:4:4",
-                            VideoCodec::DuckTileMotion => "DuckTile Motion",
-                            VideoCodec::H264AnnexB => "AMF H.264 HW",
-                        };
-                        *state.active_codec.lock().unwrap() = label.into();
-                        let _ = sender.send_frame(
-                            frame.tile_gen,
-                            frame.codec,
-                            frame.flags,
-                            width,
-                            height,
-                            cursor_x as i16,
-                            cursor_y as i16,
-                            &frame.payload,
-                            cfg_snap.fec_percent,
-                        );
-                        fps_count += 1;
+                        emit_frame(frame, width, height, cursor_x as i16, cursor_y as i16);
+                        pending_kf = false;
                     }
+                    None
                 }
                 Err(_) => {
                     std::thread::sleep(Duration::from_millis(50));
+                    None
+                }
+            };
+            if let Some((cx, cy)) = kf_cursor
+                && pending_kf
+                && let Some(bgra) = cap.last_frame_bgra()
+            {
+                enc.invalidate_keyframe();
+                if let Some(frame) = enc.encode(bgra, None, &[], &[], true, true) {
+                    emit_frame(frame, cap.width, cap.height, cx, cy);
+                    pending_kf = false;
                 }
             }
         } else {
@@ -893,15 +1277,19 @@ fn run_host_video_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_client_viewer_loop(
     state: Arc<SharedTelemetry>,
     stop: Arc<AtomicBool>,
     wake_flag: Arc<AtomicBool>,
+    vid_drop_flag: Arc<AtomicBool>,
+    ctrl_tx: Arc<Mutex<(TcpStream, SessionCipher)>>,
     latest_slot: Arc<(Mutex<Option<DecodedVideoFrame>>, Condvar)>,
     mon_rect: RECT,
     flip_safe: bool,
 ) {
     let Ok(mut viewer) = ProjectionViewer::create(mon_rect, flip_safe) else {
+        log_event("ProjectionViewer::create failed");
         return;
     };
     let mut tile_dec = DuckTileDecoder::new(1366, 768);
@@ -910,13 +1298,24 @@ fn run_client_viewer_loop(
     let mut peek_native = false;
     let mut fps_count = 0u32;
     let mut fps_timer = Instant::now();
+    let mut last_frame_at = Instant::now();
+    let mut last_kf_req = Instant::now() - Duration::from_secs(2);
+    let mut was_showing = false;
 
     while !stop.load(Ordering::Acquire) {
         if state.toggle_display_flag.swap(false, Ordering::AcqRel) {
             peek_native = !peek_native;
         }
         let should_show = wake_flag.load(Ordering::Acquire) && !peek_native;
-        viewer.set_visible(should_show, None);
+        if should_show != was_showing {
+            was_showing = should_show;
+            let (seamless, title) = state.display_wake_meta.lock().unwrap().clone();
+            viewer.set_borderless(!seamless);
+            viewer.set_visible(should_show, Some(&title));
+            if should_show {
+                last_frame_at = Instant::now();
+            }
+        }
         viewer.pump_messages();
 
         let frame_opt = {
@@ -933,6 +1332,7 @@ fn run_client_viewer_loop(
             match frame.codec {
                 VideoCodec::DuckTileLossless | VideoCodec::DuckTileMotion => {
                     if tile_dec.decode_into_canvas(&frame.payload).is_ok() {
+                        last_frame_at = Instant::now();
                         *state.active_codec.lock().unwrap() =
                             if frame.codec == VideoCodec::DuckTileLossless {
                                 "DuckTile 4:4:4".into()
@@ -957,6 +1357,7 @@ fn run_client_viewer_loop(
                     if let Some(dec) = h264_dec.as_mut()
                         && let Ok(Some((dw, dh))) = dec.decode_annex_b(&frame.payload, &mut h264_bgra)
                     {
+                        last_frame_at = Instant::now();
                         *state.active_codec.lock().unwrap() = "H.264 DXVA/MFT".into();
                         viewer.present_bgra(
                             dw,
@@ -969,6 +1370,16 @@ fn run_client_viewer_loop(
                         fps_count += 1;
                     }
                 }
+            }
+        } else if should_show
+            && (vid_drop_flag.swap(false, Ordering::AcqRel)
+                || last_frame_at.elapsed() >= Duration::from_millis(700))
+            && last_kf_req.elapsed() >= Duration::from_secs(1)
+        {
+            last_kf_req = Instant::now();
+            if let Ok(mut g) = ctrl_tx.lock() {
+                let (ref mut s, ref mut c) = *g;
+                let _ = send_encrypted(s, c, &ControlMsg::RequestKeyframe);
             }
         }
 

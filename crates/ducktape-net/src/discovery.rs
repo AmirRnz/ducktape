@@ -226,7 +226,7 @@ pub struct DiscoveryEngine {
     port: u16,
     local_beacon: DiscoveryBeacon,
     beacon_bytes: Vec<u8>,
-    cached_peer_ip: Option<Ipv4Addr>,
+    cached_peer_ips: Vec<Ipv4Addr>,
     adapters: Vec<PhysicalAdapter>,
     last_adapter_scan: Instant,
     seen: HashMap<[u8; 16], DiscoveredPeer>,
@@ -243,7 +243,7 @@ impl DiscoveryEngine {
         input_port: u16,
         video_port: u16,
         hostname: String,
-        cached_peer_ip: Option<Ipv4Addr>,
+        cached_peer_ips: Vec<Ipv4Addr>,
     ) -> io::Result<Self> {
         let p = if port == 0 { DEFAULT_DISCOVERY_PORT } else { port };
         let sock = bind_discovery_socket(p)?;
@@ -264,7 +264,7 @@ impl DiscoveryEngine {
             port: p,
             local_beacon,
             beacon_bytes,
-            cached_peer_ip,
+            cached_peer_ips,
             adapters,
             last_adapter_scan: Instant::now(),
             seen: HashMap::new(),
@@ -281,18 +281,20 @@ impl DiscoveryEngine {
         }
     }
 
-    pub fn set_cached_peer_ip(&mut self, ip: Option<Ipv4Addr>) {
-        self.cached_peer_ip = ip;
+    pub fn set_cached_peer_ips(&mut self, ips: Vec<Ipv4Addr>) {
+        self.cached_peer_ips = ips;
     }
 
-    /// Broadcast and unicast-probe across physical interfaces.
+    /// Broadcast and unicast-probe across physical interfaces and all known peer IPs.
     pub fn send_probes(&mut self) {
         if self.last_adapter_scan.elapsed() > Duration::from_secs(10) {
             self.refresh_adapters();
         }
-        // Layer 1: Cached peer unicast probe
-        if let Some(ip) = self.cached_peer_ip {
-            let _ = self.sock.send_to(&self.beacon_bytes, SocketAddrV4::new(ip, self.port));
+        // Layer 1: Cached peer unicast probes for all saved peers
+        for ip in &self.cached_peer_ips {
+            let _ = self
+                .sock
+                .send_to(&self.beacon_bytes, SocketAddrV4::new(*ip, self.port));
         }
         // Layer 2: Per-physical-adapter directed subnet broadcast
         for a in &self.adapters {

@@ -1,15 +1,13 @@
 use crate::config::AppConfig;
 use crate::os_setup::{
-    install_autostart_easy, is_autostart_enabled, send_ipc_command, setup_firewall_easy,
-    uninstall_autostart_easy,
+    install_autostart_easy, install_vdd_easy, is_autostart_enabled, send_ipc_command,
+    setup_firewall_easy, uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
 use ducktape_protocol::MonitorEdge;
 use ducktape_video::CodecPreference;
 use ducktape_video::vdd::pick_primary_and_virtual;
 use std::cell::RefCell;
-use std::os::windows::process::CommandExt;
-use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -18,7 +16,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
     D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget,
     ID2D1SolidColorBrush,
@@ -34,9 +32,9 @@ use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateCompatibleDC, CreateFontW,
-    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FW_NORMAL, FW_SEMIBOLD,
-    GetDIBits, GetObjectW, HBRUSH, HFONT, InvalidateRect, PAINTSTRUCT, ScreenToClient,
-    SetBkColor, SetTextColor, ValidateRect,
+    CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint, FW_NORMAL,
+    GetDIBits, GetObjectW, HBRUSH, HFONT, InvalidateRect, PAINTSTRUCT, ScreenToClient, SetBkColor,
+    SetTextColor, ValidateRect,
 };
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -62,10 +60,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 use windows_numerics::Vector2;
 
-fn pt2(x: f32, y: f32) -> Vector2 {
-    Vector2 { X: x, Y: y }
-}
-
 const IDC_PIN_EDIT: usize = 201;
 const IDC_IP_EDIT: usize = 202;
 const TIMER_STATUS: usize = 10;
@@ -74,14 +68,29 @@ const WM_APP_ACTION_DONE: u32 = WM_APP + 50;
 const LOGICAL_W: f32 = 860.0;
 const LOGICAL_H: f32 = 620.0;
 
-// Edit control brush kept outside RefCell so WM_CTLCOLOREDIT never re-enters UI_STATE.
 static EDIT_BG_BRUSH: AtomicUsize = AtomicUsize::new(0);
-static ASYNC_RESULT: Mutex<Option<(String, bool)>> = Mutex::new(None);
+static ASYNC_RESULT: Mutex<Option<(String, u8)>> = Mutex::new(None);
+
+const ACTION_NONE: u8 = 0;
+const ACTION_AUTOSTART: u8 = 1;
+const ACTION_VDD: u8 = 2;
+
+fn pt2(x: f32, y: f32) -> Vector2 {
+    Vector2 { X: x, Y: y }
+}
 
 #[derive(Clone, Copy)]
 struct HitZone {
     id: u32,
     rect: D2D_RECT_F,
+}
+
+#[derive(Clone)]
+struct PeerUiRow {
+    id: String,
+    hostname: String,
+    ip: String,
+    state: String,
 }
 
 const BTN_ROLE_SERVER: u32 = 1;
@@ -97,17 +106,27 @@ const BTN_RATE_250: u32 = 10;
 const BTN_RATE_500: u32 = 11;
 const BTN_SMART_SLEEP: u32 = 12;
 const BTN_GAME_MODE: u32 = 13;
-const BTN_AUTOSTART: u32 = 14;
-const BTN_WIFI_SHIELD: u32 = 15;
-const BTN_RESIST: u32 = 16;
-const BTN_FIREWALL: u32 = 17;
-const BTN_INSTALL_VDD: u32 = 18;
-const BTN_SAVE: u32 = 19;
+const BTN_AUTO_CONNECT: u32 = 14;
+const BTN_AUTOSTART: u32 = 15;
+const BTN_WIFI_SHIELD: u32 = 16;
+const BTN_RESIST: u32 = 17;
+const BTN_FIREWALL: u32 = 18;
+const BTN_INSTALL_VDD: u32 = 19;
+const BTN_SAVE: u32 = 20;
+const BTN_PEER_ACT_0: u32 = 30;
+const BTN_PEER_ACT_1: u32 = 31;
+const BTN_PEER_DEL_0: u32 = 40;
+const BTN_PEER_DEL_1: u32 = 41;
 
 enum SideEffect {
     SetPinText(String),
     SaveAndPair { cfg: AppConfig, pin: String },
     SaveConfig(AppConfig),
+    SetAutoConnect(bool),
+    ConnectPeer(String),
+    DisconnectPeer,
+    ForgetPeer(String),
+    ClearPeers,
     ToggleAutostart(bool),
     SetupFirewall,
     InstallVdd,
@@ -126,6 +145,7 @@ struct SettingsUiState {
     vdd_label: String,
     autostart_on: bool,
     status_line: String,
+    peers: Vec<PeerUiRow>,
     toast: String,
     toast_is_ok: bool,
     busy_action: bool,
@@ -201,6 +221,47 @@ fn parse_status(raw: &str, key: &str) -> String {
     String::new()
 }
 
+fn parse_peers_ipc(raw: &str) -> Vec<PeerUiRow> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let mut cols = line.split('|');
+        if cols.next() != Some("PEER") {
+            continue;
+        }
+        if let (Some(id), Some(hostname), Some(ip), _, Some(state)) =
+            (cols.next(), cols.next(), cols.next(), cols.next(), cols.next())
+        {
+            out.push(PeerUiRow {
+                id: id.to_string(),
+                hostname: hostname.to_string(),
+                ip: ip.to_string(),
+                state: state.to_string(),
+            });
+        }
+    }
+    out
+}
+
+fn peers_from_cfg(cfg: &AppConfig) -> Vec<PeerUiRow> {
+    cfg.paired_peers
+        .iter()
+        .map(|p| PeerUiRow {
+            id: p.device_id_hex.clone(),
+            hostname: p.hostname.clone(),
+            ip: p.last_ip.clone().unwrap_or_default(),
+            state: "offline".into(),
+        })
+        .collect()
+}
+
+fn detect_vdd_label(pref: &str) -> String {
+    let (_, vmon) = pick_primary_and_virtual(Some(pref));
+    match vmon {
+        Some(m) => format!("Virtual display active ({}x{})", m.width, m.height),
+        None => "No virtual display driver (Window Teleport ready)".into(),
+    }
+}
+
 fn enable_dark_title_bar(hwnd: HWND) {
     let dark: i32 = 1;
     unsafe {
@@ -222,16 +283,15 @@ fn enable_dark_title_bar(hwnd: HWND) {
     }
 }
 
-fn create_scaled_edit_font(scale: f32, bold: bool, mono: bool) -> HFONT {
-    let h = -((13.5 * scale).round() as i32).max(11);
-    let face = if mono { "Consolas" } else { "Segoe UI" };
+fn create_scaled_edit_font(scale: f32) -> HFONT {
+    let h = -((13.0 * scale).round() as i32).max(11);
     unsafe {
         CreateFontW(
             h,
             0,
             0,
             0,
-            if bold { FW_SEMIBOLD.0 } else { FW_NORMAL.0 } as i32,
+            FW_NORMAL.0 as i32,
             0,
             0,
             0,
@@ -240,7 +300,7 @@ fn create_scaled_edit_font(scale: f32, bold: bool, mono: bool) -> HFONT {
             Default::default(),
             Default::default(),
             Default::default(),
-            PCWSTR(wide(face).as_ptr()),
+            PCWSTR(wide("Segoe UI").as_ptr()),
         )
     }
 }
@@ -248,24 +308,24 @@ fn create_scaled_edit_font(scale: f32, bold: bool, mono: bool) -> HFONT {
 fn layout_child_edits(st: &mut SettingsUiState) {
     let s = st.scale;
     let px = |v: f32| (v * s).round() as i32;
-    let new_font = create_scaled_edit_font(s, false, false);
+    let new_font = create_scaled_edit_font(s);
     unsafe {
         let _ = SetWindowPos(
             st.pin_edit,
             None,
             px(462.0),
-            px(214.0),
+            px(194.0),
             px(110.0),
-            px(22.0),
+            px(18.0),
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
         let _ = SetWindowPos(
             st.ip_edit,
             None,
             px(462.0),
-            px(273.0),
+            px(243.0),
             px(352.0),
-            px(22.0),
+            px(18.0),
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
         SendMessageW(
@@ -334,7 +394,6 @@ fn load_icon_bitmap(rt: &ID2D1HwndRenderTarget, hicon: HICON) -> Option<ID2D1Bit
             );
             let _ = DeleteDC(dc);
             if lines > 0 {
-                // Premultiply alpha for Direct2D PREMULTIPLIED bitmap format.
                 let any_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
                 for px in pixels.as_chunks_mut::<4>().0 {
                     let a = if any_alpha { u16::from(px[3]) } else { 255 };
@@ -380,11 +439,7 @@ pub fn run_settings_window() {
 
     let cfg = AppConfig::load_or_create();
     let fingerprint = cfg.identity().fingerprint();
-    let (_, vmon) = pick_primary_and_virtual(Some(&cfg.preferred_virtual_monitor));
-    let vdd_label = match vmon {
-        Some(m) => format!("Virtual display active ({}x{})", m.width, m.height),
-        None => "No virtual display driver (Window Teleport ready)".into(),
-    };
+    let vdd_label = detect_vdd_label(&cfg.preferred_virtual_monitor);
     let autostart_on = is_autostart_enabled();
 
     let d2d_factory: ID2D1Factory =
@@ -393,7 +448,7 @@ pub fn run_settings_window() {
     let dw_factory: IDWriteFactory =
         unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("DWriteCreateFactory");
 
-    let make_fmt = |sz: f32, weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT, align| -> IDWriteTextFormat {
+    let make_fmt = |sz: f32, weight, align| -> IDWriteTextFormat {
         unsafe {
             let f = dw_factory
                 .CreateTextFormat(
@@ -511,11 +566,14 @@ pub fn run_settings_window() {
             Default::default(),
             PCWSTR(edit_cls.as_ptr()),
             PCWSTR(wide("").as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_CENTER | ES_NUMBER) as u32),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE((ES_CENTER | ES_NUMBER) as u32),
             462,
-            214,
+            194,
             110,
-            22,
+            18,
             Some(hwnd),
             Some(HMENU(IDC_PIN_EDIT as *mut _)),
             Some(hinst.into()),
@@ -531,11 +589,14 @@ pub fn run_settings_window() {
             Default::default(),
             PCWSTR(edit_cls.as_ptr()),
             PCWSTR(wide(&cfg.peer_ip_override).as_ptr()),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_LEFT as u32),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_LEFT as u32),
             462,
-            273,
+            243,
             352,
-            22,
+            18,
             Some(hwnd),
             Some(HMENU(IDC_IP_EDIT as *mut _)),
             Some(hinst.into()),
@@ -545,7 +606,10 @@ pub fn run_settings_window() {
     };
 
     let status_line = send_ipc_command("GET_STATUS")
-        .unwrap_or_else(|_| "linked=0|status=Daemon idle".into());
+        .unwrap_or_else(|_| "linked=0|standby=0|status=Daemon idle".into());
+    let peers = send_ipc_command("GET_PEERS")
+        .map(|s| parse_peers_ipc(&s))
+        .unwrap_or_else(|_| peers_from_cfg(&cfg));
 
     UI_STATE.with(|cell| {
         let mut st = SettingsUiState {
@@ -561,6 +625,7 @@ pub fn run_settings_window() {
             vdd_label,
             autostart_on,
             status_line,
+            peers,
             toast: String::new(),
             toast_is_ok: true,
             busy_action: false,
@@ -570,7 +635,7 @@ pub fn run_settings_window() {
             dragging_client: false,
             client_drag_pt: (0.0, 0.0),
             client_rect: D2D_RECT_F::default(),
-            hits: Vec::with_capacity(24),
+            hits: Vec::with_capacity(28),
             d2d_factory,
             _dw_factory: dw_factory,
             rt: None,
@@ -725,7 +790,7 @@ fn draw_switch(
     } else {
         r.left + radius
     };
-    let ellipse = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+    let ellipse = D2D1_ELLIPSE {
         point: pt2(cx, cy),
         radiusX: knob_r,
         radiusY: knob_r,
@@ -840,7 +905,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            &format!("v0.1.0  ·  Device ID {}", st.fingerprint),
+            &format!("v0.2.0  ·  Device ID {}", st.fingerprint),
             D2D_RECT_F {
                 left: 86.0,
                 top: 44.0,
@@ -851,6 +916,7 @@ fn render_ui(st: &mut SettingsUiState) {
         );
 
         let linked = parse_status(&st.status_line, "linked") == "1";
+        let standby = parse_status(&st.status_line, "standby") == "1";
         let pill_rect = D2D_RECT_F {
             left: 560.0,
             top: 27.0,
@@ -864,7 +930,7 @@ fn render_ui(st: &mut SettingsUiState) {
         };
         rt.FillRoundedRectangle(&rrect(pill_rect.left, pill_rect.top, pill_rect.right, pill_rect.bottom, 17.0), pill_bg);
         rt.DrawRoundedRectangle(&rrect(pill_rect.left, pill_rect.top, pill_rect.right, pill_rect.bottom, 17.0), pill_fg, 1.0, None);
-        let dot = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+        let dot = D2D1_ELLIPSE {
             point: pt2(pill_rect.left + 16.0, 44.0),
             radiusX: 4.0,
             radiusY: 4.0,
@@ -877,6 +943,8 @@ fn render_ui(st: &mut SettingsUiState) {
                 / 1000.0;
             let peer = parse_status(&st.status_line, "peer");
             format!("Connected · {peer} · {rtt:.1} ms")
+        } else if standby {
+            "Standby (manual connect)".into()
         } else {
             "Waiting for peer".into()
         };
@@ -927,24 +995,12 @@ fn render_ui(st: &mut SettingsUiState) {
         rt.DrawRoundedRectangle(&canvas, &b_border, 1.0, None);
         let mut gx = 60.0f32;
         while gx < 406.0 {
-            rt.DrawLine(
-                pt2(gx, 129.0),
-                pt2(gx, 315.0),
-                &b_grid,
-                1.0,
-                None,
-            );
+            rt.DrawLine(pt2(gx, 129.0), pt2(gx, 315.0), &b_grid, 1.0, None);
             gx += 24.0;
         }
         let mut gy = 152.0f32;
         while gy < 316.0 {
-            rt.DrawLine(
-                pt2(37.0, gy),
-                pt2(405.0, gy),
-                &b_grid,
-                1.0,
-                None,
-            );
+            rt.DrawLine(pt2(37.0, gy), pt2(405.0, gy), &b_grid, 1.0, None);
             gy += 24.0;
         }
 
@@ -1018,7 +1074,6 @@ fn render_ui(st: &mut SettingsUiState) {
             "Client",
         );
 
-        // Glow bar along the shared active edge on Server
         let seam = match st.cfg.client_edge {
             MonitorEdge::Right => D2D_RECT_F {
                 left: srv_rc.right + 2.0,
@@ -1073,29 +1128,28 @@ fn render_ui(st: &mut SettingsUiState) {
             "Role & Pairing",
             D2D_RECT_F {
                 left: 454.0,
-                top: 96.0,
+                top: 94.0,
                 right: 680.0,
-                bottom: 120.0,
+                bottom: 116.0,
             },
             &b_text,
         );
 
-        // 2-way Server / Client segmented pill
         let is_client = st.cfg.is_client();
-        rt.FillRoundedRectangle(&rrect(454.0, 126.0, 824.0, 160.0, 7.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(454.0, 126.0, 824.0, 160.0, 7.0), &b_border, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(454.0, 120.0, 824.0, 150.0, 7.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(454.0, 120.0, 824.0, 150.0, 7.0), &b_border, 1.0, None);
 
         let srv_seg = D2D_RECT_F {
             left: 457.0,
-            top: 129.0,
+            top: 123.0,
             right: 638.0,
-            bottom: 157.0,
+            bottom: 147.0,
         };
         let cli_seg = D2D_RECT_F {
             left: 640.0,
-            top: 129.0,
+            top: 123.0,
             right: 821.0,
-            bottom: 157.0,
+            bottom: 147.0,
         };
         let srv_hov = push_hit(&mut st.hits, BTN_ROLE_SERVER, srv_seg);
         let cli_hov = push_hit(&mut st.hits, BTN_ROLE_CLIENT, cli_seg);
@@ -1126,9 +1180,9 @@ fn render_ui(st: &mut SettingsUiState) {
             role_desc,
             D2D_RECT_F {
                 left: 454.0,
-                top: 164.0,
+                top: 152.0,
                 right: 824.0,
-                bottom: 184.0,
+                bottom: 168.0,
             },
             &b_muted,
         );
@@ -1136,60 +1190,124 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            "Pairing PIN",
+            "Pairing PIN (pair once — remembered automatically)",
             D2D_RECT_F {
                 left: 454.0,
-                top: 188.0,
-                right: 580.0,
-                bottom: 206.0,
+                top: 171.0,
+                right: 824.0,
+                bottom: 187.0,
             },
             &b_sub,
         );
-        // Rounded dark input frame behind pin_edit
-        rt.FillRoundedRectangle(&rrect(454.0, 208.0, 580.0, 240.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(454.0, 208.0, 580.0, 240.0, 6.0), &b_border_hi, 1.0, None);
-        draw_button(&mut st.hits, BTN_GEN_PIN, 590.0, 208.0, 702.0, 240.0, "Generate", false);
-        draw_button(&mut st.hits, BTN_PAIR_NOW, 710.0, 208.0, 824.0, 240.0, "Pair", true);
+        rt.FillRoundedRectangle(&rrect(454.0, 189.0, 580.0, 217.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(454.0, 189.0, 580.0, 217.0, 6.0), &b_border_hi, 1.0, None);
+        draw_button(&mut st.hits, BTN_GEN_PIN, 590.0, 189.0, 702.0, 217.0, "Generate", false);
+        draw_button(&mut st.hits, BTN_PAIR_NOW, 710.0, 189.0, 824.0, 217.0, "Pair", true);
 
         draw_text(
             &rt,
             &st.font_small,
-            "Direct Peer IP (optional)",
+            "Direct Peer IP (optional fallback)",
             D2D_RECT_F {
                 left: 454.0,
-                top: 247.0,
+                top: 220.0,
                 right: 760.0,
-                bottom: 265.0,
+                bottom: 236.0,
             },
             &b_sub,
         );
-        rt.FillRoundedRectangle(&rrect(454.0, 267.0, 824.0, 299.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(454.0, 267.0, 824.0, 299.0, 6.0), &b_border_hi, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(454.0, 238.0, 824.0, 266.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(454.0, 238.0, 824.0, 266.0, 6.0), &b_border_hi, 1.0, None);
 
-        let peer_summary = if st.cfg.paired_peers.is_empty() {
-            "Paired Devices: None".into()
-        } else {
-            let names: Vec<&str> = st.cfg.paired_peers.iter().map(|p| p.hostname.as_str()).collect();
-            format!("Paired Devices ({}): {}", st.cfg.paired_peers.len(), names.join(", "))
-        };
+        let dev_hdr = format!("Saved Devices ({})", st.peers.len());
         draw_text(
             &rt,
             &st.font_small,
-            &peer_summary,
+            &dev_hdr,
             D2D_RECT_F {
                 left: 454.0,
-                top: 312.0,
-                right: 742.0,
-                bottom: 342.0,
+                top: 271.0,
+                right: 740.0,
+                bottom: 291.0,
             },
             &b_sub,
         );
-        if !st.cfg.paired_peers.is_empty() {
-            draw_button(&mut st.hits, BTN_CLEAR_PEERS, 750.0, 313.0, 824.0, 341.0, "Clear", false);
+        if !st.peers.is_empty() {
+            draw_button(&mut st.hits, BTN_CLEAR_PEERS, 764.0, 271.0, 824.0, 290.0, "Clear All", false);
+        }
+
+        if st.peers.is_empty() {
+            rt.FillRoundedRectangle(&rrect(454.0, 296.0, 824.0, 344.0, 6.0), &b_inset);
+            rt.DrawRoundedRectangle(&rrect(454.0, 296.0, 824.0, 344.0, 6.0), &b_border, 1.0, None);
+            draw_text(
+                &rt,
+                &st.font_small,
+                "No paired devices yet — generate a 6-digit PIN above to pair once.",
+                D2D_RECT_F {
+                    left: 466.0,
+                    top: 296.0,
+                    right: 814.0,
+                    bottom: 344.0,
+                },
+                &b_muted,
+            );
+        } else {
+            let act_ids = [BTN_PEER_ACT_0, BTN_PEER_ACT_1];
+            let del_ids = [BTN_PEER_DEL_0, BTN_PEER_DEL_1];
+            for (idx, p) in st.peers.iter().take(2).enumerate() {
+                let y0 = 294.0 + (idx as f32) * 29.0;
+                let y1 = y0 + 25.0;
+                rt.FillRoundedRectangle(&rrect(454.0, y0, 700.0, y1, 5.0), &b_inset);
+                rt.DrawRoundedRectangle(&rrect(454.0, y0, 700.0, y1, 5.0), &b_border, 1.0, None);
+                let dot_brush = match p.state.as_str() {
+                    "connected" => &b_green,
+                    "online" => &b_gold,
+                    _ => &b_muted,
+                };
+                let pdot = D2D1_ELLIPSE {
+                    point: pt2(466.0, (y0 + y1) * 0.5),
+                    radiusX: 3.8,
+                    radiusY: 3.8,
+                };
+                rt.FillEllipse(&pdot, dot_brush);
+                let row_txt = if p.ip.is_empty() {
+                    p.hostname.clone()
+                } else {
+                    format!("{} · {}", p.hostname, p.ip)
+                };
+                draw_text(
+                    &rt,
+                    &st.font_small,
+                    &row_txt,
+                    D2D_RECT_F {
+                        left: 476.0,
+                        top: y0,
+                        right: 696.0,
+                        bottom: y1,
+                    },
+                    &b_text,
+                );
+                let act_lbl = if p.state == "connected" {
+                    "Disconnect"
+                } else {
+                    "Connect"
+                };
+                draw_button(
+                    &mut st.hits,
+                    act_ids[idx],
+                    706.0,
+                    y0,
+                    792.0,
+                    y1,
+                    act_lbl,
+                    p.state != "connected",
+                );
+                draw_button(&mut st.hits, del_ids[idx], 797.0, y0, 824.0, y1, "×", false);
+            }
         }
 
         // Bottom Card: Performance & System
-        let bcard = rrect(20.0, 368.0, LOGICAL_W - 20.0, 554.0, 10.0);
+        let bcard = rrect(20.0, 364.0, LOGICAL_W - 20.0, 558.0, 10.0);
         rt.FillRoundedRectangle(&bcard, &b_card);
         rt.DrawRoundedRectangle(&bcard, &b_border, 1.0, None);
         draw_text(
@@ -1198,9 +1316,9 @@ fn render_ui(st: &mut SettingsUiState) {
             "Performance & System",
             D2D_RECT_F {
                 left: 36.0,
-                top: 376.0,
+                top: 372.0,
                 right: 320.0,
-                bottom: 400.0,
+                bottom: 394.0,
             },
             &b_text,
         );
@@ -1210,35 +1328,29 @@ fn render_ui(st: &mut SettingsUiState) {
             &st.vdd_label,
             D2D_RECT_F {
                 left: 340.0,
-                top: 377.0,
+                top: 372.0,
                 right: 824.0,
-                bottom: 400.0,
+                bottom: 394.0,
             },
             &b_muted,
         );
-        rt.DrawLine(
-            pt2(432.0, 408.0),
-            pt2(432.0, 540.0),
-            &b_border,
-            1.0,
-            None,
-        );
+        rt.DrawLine(pt2(432.0, 402.0), pt2(432.0, 548.0), &b_border, 1.0, None);
 
-        // Left column: Video Codec segmented
+        // Left column: Video Codec
         draw_text(
             &rt,
             &st.font_body,
             "Video Codec",
             D2D_RECT_F {
                 left: 36.0,
-                top: 408.0,
+                top: 404.0,
                 right: 175.0,
-                bottom: 436.0,
+                bottom: 432.0,
             },
             &b_sub,
         );
-        rt.FillRoundedRectangle(&rrect(178.0, 408.0, 412.0, 436.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(178.0, 408.0, 412.0, 436.0, 6.0), &b_border, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(178.0, 404.0, 412.0, 432.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(178.0, 404.0, 412.0, 432.0, 6.0), &b_border, 1.0, None);
         let codecs = [
             (BTN_CODEC_AUTO, "Auto", CodecPreference::AutoHybrid, 180.0, 256.0),
             (BTN_CODEC_TILE, "Lossless", CodecPreference::DuckTileOnly, 257.0, 333.0),
@@ -1247,38 +1359,38 @@ fn render_ui(st: &mut SettingsUiState) {
         for (cid, lbl, pref, x0, x1) in codecs {
             let r = D2D_RECT_F {
                 left: x0,
-                top: 410.0,
+                top: 406.0,
                 right: x1,
-                bottom: 434.0,
+                bottom: 430.0,
             };
             let hov = push_hit(&mut st.hits, cid, r);
             if st.cfg.codec_mode == pref {
-                rt.FillRoundedRectangle(&rrect(x0, 410.0, x1, 434.0, 4.0), &b_gold_soft);
-                rt.DrawRoundedRectangle(&rrect(x0, 410.0, x1, 434.0, 4.0), &b_gold, 1.0, None);
+                rt.FillRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_gold_soft);
+                rt.DrawRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_gold, 1.0, None);
                 draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
             } else {
                 if hov {
-                    rt.FillRoundedRectangle(&rrect(x0, 410.0, x1, 434.0, 4.0), &b_btn_hover);
+                    rt.FillRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_btn_hover);
                 }
                 draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
             }
         }
 
-        // Mouse Rate segmented
+        // Mouse Rate
         draw_text(
             &rt,
             &st.font_body,
             "Mouse Rate",
             D2D_RECT_F {
                 left: 36.0,
-                top: 444.0,
+                top: 440.0,
                 right: 175.0,
-                bottom: 472.0,
+                bottom: 468.0,
             },
             &b_sub,
         );
-        rt.FillRoundedRectangle(&rrect(178.0, 444.0, 412.0, 472.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(178.0, 444.0, 412.0, 472.0, 6.0), &b_border, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(178.0, 440.0, 412.0, 468.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(178.0, 440.0, 412.0, 468.0, 6.0), &b_border, 1.0, None);
         let rates = [
             (BTN_RATE_125, "125 Hz", 125u32, 180.0, 256.0),
             (BTN_RATE_250, "250 Hz", 250u32, 257.0, 333.0),
@@ -1287,41 +1399,40 @@ fn render_ui(st: &mut SettingsUiState) {
         for (rid, lbl, hz, x0, x1) in rates {
             let r = D2D_RECT_F {
                 left: x0,
-                top: 446.0,
+                top: 442.0,
                 right: x1,
-                bottom: 470.0,
+                bottom: 466.0,
             };
             let hov = push_hit(&mut st.hits, rid, r);
             if st.cfg.input_rate_hz == hz {
-                rt.FillRoundedRectangle(&rrect(x0, 446.0, x1, 470.0, 4.0), &b_gold_soft);
-                rt.DrawRoundedRectangle(&rrect(x0, 446.0, x1, 470.0, 4.0), &b_gold, 1.0, None);
+                rt.FillRoundedRectangle(&rrect(x0, 442.0, x1, 466.0, 4.0), &b_gold_soft);
+                rt.DrawRoundedRectangle(&rrect(x0, 442.0, x1, 466.0, 4.0), &b_gold, 1.0, None);
                 draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
             } else {
                 if hov {
-                    rt.FillRoundedRectangle(&rrect(x0, 446.0, x1, 470.0, 4.0), &b_btn_hover);
+                    rt.FillRoundedRectangle(&rrect(x0, 442.0, x1, 466.0, 4.0), &b_btn_hover);
                 }
                 draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
             }
         }
 
-        // Left toggles
         draw_text(
             &rt,
             &st.font_body,
             "Smart-Sleep Display (0% idle load)",
             D2D_RECT_F {
                 left: 36.0,
-                top: 482.0,
+                top: 478.0,
                 right: 350.0,
-                bottom: 508.0,
+                bottom: 504.0,
             },
             &b_sub,
         );
         let sw_sleep = D2D_RECT_F {
             left: 366.0,
-            top: 483.0,
+            top: 479.0,
             right: 412.0,
-            bottom: 507.0,
+            bottom: 503.0,
         };
         let hov_sleep = push_hit(&mut st.hits, BTN_SMART_SLEEP, sw_sleep);
         draw_switch(&rt, sw_sleep, st.cfg.smart_sleep_vdd, hov_sleep, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
@@ -1332,39 +1443,60 @@ fn render_ui(st: &mut SettingsUiState) {
             "Relative Mouse (Games)",
             D2D_RECT_F {
                 left: 36.0,
-                top: 516.0,
+                top: 514.0,
                 right: 350.0,
-                bottom: 542.0,
+                bottom: 540.0,
             },
             &b_sub,
         );
         let sw_game = D2D_RECT_F {
             left: 366.0,
-            top: 517.0,
+            top: 515.0,
             right: 412.0,
-            bottom: 541.0,
+            bottom: 539.0,
         };
         let hov_game = push_hit(&mut st.hits, BTN_GAME_MODE, sw_game);
         draw_switch(&rt, sw_game, st.cfg.game_mode_rel, hov_game, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
 
-        // Right column: System & Network
+        // Right column: Auto-Connect + System & Network
+        draw_text(
+            &rt,
+            &st.font_body,
+            "Auto-Connect Paired Devices",
+            D2D_RECT_F {
+                left: 454.0,
+                top: 402.0,
+                right: 760.0,
+                bottom: 428.0,
+            },
+            &b_sub,
+        );
+        let sw_ac = D2D_RECT_F {
+            left: 778.0,
+            top: 403.0,
+            right: 824.0,
+            bottom: 427.0,
+        };
+        let hov_ac = push_hit(&mut st.hits, BTN_AUTO_CONNECT, sw_ac);
+        draw_switch(&rt, sw_ac, st.cfg.auto_connect, hov_ac, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
+
         draw_text(
             &rt,
             &st.font_body,
             "Start with Windows",
             D2D_RECT_F {
                 left: 454.0,
-                top: 408.0,
+                top: 432.0,
                 right: 760.0,
-                bottom: 434.0,
+                bottom: 458.0,
             },
             &b_sub,
         );
         let sw_auto = D2D_RECT_F {
             left: 778.0,
-            top: 409.0,
+            top: 433.0,
             right: 824.0,
-            bottom: 433.0,
+            bottom: 457.0,
         };
         let hov_auto = push_hit(&mut st.hits, BTN_AUTOSTART, sw_auto);
         draw_switch(&rt, sw_auto, st.autostart_on, hov_auto, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
@@ -1375,17 +1507,17 @@ fn render_ui(st: &mut SettingsUiState) {
             "Wi-Fi Scan Shield (anti-jitter)",
             D2D_RECT_F {
                 left: 454.0,
-                top: 440.0,
+                top: 462.0,
                 right: 760.0,
-                bottom: 466.0,
+                bottom: 488.0,
             },
             &b_sub,
         );
         let sw_wifi = D2D_RECT_F {
             left: 778.0,
-            top: 441.0,
+            top: 463.0,
             right: 824.0,
-            bottom: 465.0,
+            bottom: 487.0,
         };
         let hov_wifi = push_hit(&mut st.hits, BTN_WIFI_SHIELD, sw_wifi);
         draw_switch(&rt, sw_wifi, st.cfg.wifi_shield, hov_wifi, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
@@ -1396,9 +1528,9 @@ fn render_ui(st: &mut SettingsUiState) {
             "Edge Crossing Barrier",
             D2D_RECT_F {
                 left: 454.0,
-                top: 474.0,
+                top: 492.0,
                 right: 680.0,
-                bottom: 502.0,
+                bottom: 518.0,
             },
             &b_sub,
         );
@@ -1407,13 +1539,13 @@ fn render_ui(st: &mut SettingsUiState) {
         } else {
             format!("{} px", st.cfg.edge_resistance_px)
         };
-        draw_button(&mut st.hits, BTN_RESIST, 728.0, 474.0, 824.0, 502.0, &resist_txt, false);
+        draw_button(&mut st.hits, BTN_RESIST, 728.0, 492.0, 824.0, 518.0, &resist_txt, false);
 
-        draw_button(&mut st.hits, BTN_FIREWALL, 454.0, 513.0, 634.0, 543.0, "Configure Firewall", false);
-        draw_button(&mut st.hits, BTN_INSTALL_VDD, 644.0, 513.0, 824.0, 543.0, "Virtual Display Driver", false);
+        draw_button(&mut st.hits, BTN_FIREWALL, 454.0, 523.0, 634.0, 550.0, "Configure Firewall", false);
+        draw_button(&mut st.hits, BTN_INSTALL_VDD, 644.0, 523.0, 824.0, 550.0, "Virtual Display Driver", false);
 
         // Footer bar
-        let footer_msg = if !st.toast.is_empty() {
+        if !st.toast.is_empty() {
             let fg = if st.toast_is_ok { &b_gold } else { &b_amber };
             rt.FillRoundedRectangle(&rrect(20.0, 568.0, 646.0, 602.0, 7.0), &b_card);
             rt.DrawRoundedRectangle(&rrect(20.0, 568.0, 646.0, 602.0, 7.0), fg, 1.0, None);
@@ -1429,11 +1561,7 @@ fn render_ui(st: &mut SettingsUiState) {
                 },
                 fg,
             );
-            true
         } else {
-            false
-        };
-        if !footer_msg {
             draw_text(
                 &rt,
                 &st.font_small,
@@ -1457,7 +1585,11 @@ fn render_ui(st: &mut SettingsUiState) {
     }
 }
 
-fn spawn_async_action(hwnd: HWND, action: impl FnOnce() -> Result<String, String> + Send + 'static, is_autostart: bool) {
+fn spawn_async_action(
+    hwnd: HWND,
+    action: impl FnOnce() -> Result<String, String> + Send + 'static,
+    kind: u8,
+) {
     let hwnd_raw = hwnd.0 as usize;
     std::thread::spawn(move || {
         let res = action();
@@ -1465,7 +1597,7 @@ fn spawn_async_action(hwnd: HWND, action: impl FnOnce() -> Result<String, String
             Ok(m) | Err(m) => m,
         };
         if let Ok(mut g) = ASYNC_RESULT.lock() {
-            *g = Some((msg, is_autostart));
+            *g = Some((msg, kind));
         }
         unsafe {
             let _ = PostMessageW(
@@ -1474,6 +1606,23 @@ fn spawn_async_action(hwnd: HWND, action: impl FnOnce() -> Result<String, String
                 WPARAM(0),
                 LPARAM(0),
             );
+        }
+    });
+}
+
+fn refresh_peers_into_ui() {
+    let peers_res = send_ipc_command("GET_PEERS").map(|s| parse_peers_ipc(&s));
+    UI_STATE.with(|cell| {
+        if let Ok(mut b) = cell.try_borrow_mut()
+            && let Some(st) = b.as_mut()
+        {
+            match peers_res {
+                Ok(list) => st.peers = list,
+                Err(_) => {
+                    let disk = AppConfig::load_or_create();
+                    st.peers = peers_from_cfg(&disk);
+                }
+            }
         }
     });
 }
@@ -1503,7 +1652,7 @@ fn run_side_effect(hwnd: HWND, pin_edit: HWND, effect: SideEffect) {
             });
         }
         SideEffect::SaveAndPair { cfg, pin } => {
-            let _ = cfg.save();
+            let _ = cfg.save_preserving_peers();
             let _ = send_ipc_command("RELOAD_CONFIG");
             std::thread::sleep(std::time::Duration::from_millis(60));
             let res = send_ipc_command(&format!("START_PAIR {pin}"));
@@ -1525,7 +1674,7 @@ fn run_side_effect(hwnd: HWND, pin_edit: HWND, effect: SideEffect) {
             });
         }
         SideEffect::SaveConfig(cfg) => {
-            let save_res = cfg.save();
+            let save_res = cfg.save_preserving_peers();
             let (msg, ok) = match save_res {
                 Ok(()) => match send_ipc_command("RELOAD_CONFIG") {
                     Ok(_) => ("Settings saved and applied live.".into(), true),
@@ -1542,6 +1691,91 @@ fn run_side_effect(hwnd: HWND, pin_edit: HWND, effect: SideEffect) {
                 }
             });
         }
+        SideEffect::SetAutoConnect(en) => {
+            let flag = if en { "1" } else { "0" };
+            let res = send_ipc_command(&format!("SET_AUTO_CONNECT {flag}"));
+            UI_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    if res.is_err() {
+                        let _ = st.cfg.save_preserving_peers();
+                    }
+                    st.toast = if en {
+                        "Auto-Connect enabled — saved devices link automatically.".into()
+                    } else {
+                        "Auto-Connect disabled — choose a device manually to connect.".into()
+                    };
+                    st.toast_is_ok = true;
+                }
+            });
+        }
+        SideEffect::ConnectPeer(id) => {
+            let res = send_ipc_command(&format!("CONNECT_PEER {id}"));
+            UI_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    match res {
+                        Ok(_) => {
+                            st.toast = "Connecting to selected device...".into();
+                            st.toast_is_ok = true;
+                        }
+                        Err(e) => {
+                            st.toast = e;
+                            st.toast_is_ok = false;
+                        }
+                    }
+                }
+            });
+            refresh_peers_into_ui();
+        }
+        SideEffect::DisconnectPeer => {
+            let _ = send_ipc_command("DISCONNECT");
+            UI_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    st.toast = "Disconnected into standby.".into();
+                    st.toast_is_ok = true;
+                }
+            });
+            refresh_peers_into_ui();
+        }
+        SideEffect::ForgetPeer(id) => {
+            if send_ipc_command(&format!("FORGET_PEER {id}")).is_err() {
+                let mut disk = AppConfig::load_or_create();
+                disk.remove_peer(&id);
+                let _ = disk.save();
+            }
+            UI_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    st.cfg.remove_peer(&id);
+                    st.toast = "Removed saved device.".into();
+                    st.toast_is_ok = true;
+                }
+            });
+            refresh_peers_into_ui();
+        }
+        SideEffect::ClearPeers => {
+            if send_ipc_command("CLEAR_PEERS").is_err() {
+                let mut disk = AppConfig::load_or_create();
+                disk.paired_peers.clear();
+                let _ = disk.save();
+            }
+            UI_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    st.cfg.paired_peers.clear();
+                    st.peers.clear();
+                    st.toast = "Cleared all saved devices.".into();
+                    st.toast_is_ok = true;
+                }
+            });
+        }
         SideEffect::ToggleAutostart(currently_on) => {
             spawn_async_action(
                 hwnd,
@@ -1552,49 +1786,25 @@ fn run_side_effect(hwnd: HWND, pin_edit: HWND, effect: SideEffect) {
                         install_autostart_easy()
                     }
                 },
-                true,
+                ACTION_AUTOSTART,
             );
         }
         SideEffect::SetupFirewall => {
-            spawn_async_action(hwnd, setup_firewall_easy, false);
+            spawn_async_action(hwnd, setup_firewall_easy, ACTION_NONE);
         }
         SideEffect::InstallVdd => {
-            let mut launched = false;
-            if let Ok(exe) = std::env::current_exe() {
-                let mut dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                for _ in 0..4 {
-                    let cand = dir.join("scripts").join("install-vdd.ps1");
-                    if cand.exists() {
-                        let _ = Command::new("powershell.exe")
-                            .creation_flags(0x0000_0010)
-                            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                            .arg(cand)
-                            .spawn();
-                        launched = true;
-                        break;
-                    }
-                    if !dir.pop() {
-                        break;
-                    }
-                }
-            }
-            UI_STATE.with(|cell| {
-                if let Ok(mut b) = cell.try_borrow_mut()
-                    && let Some(st) = b.as_mut()
-                {
-                    st.toast = if launched {
-                        "Launched Virtual Display Driver installer.".into()
-                    } else {
-                        "Run scripts\\install-vdd.ps1 from the DuckTape folder.".into()
-                    };
-                    st.toast_is_ok = launched;
-                }
-            });
+            spawn_async_action(hwnd, install_vdd_easy, ACTION_VDD);
         }
     }
 }
 
-fn process_click(st: &mut SettingsUiState, x: f32, y: f32, pin_txt: &str, ip_txt: &str) -> Option<SideEffect> {
+fn process_click(
+    st: &mut SettingsUiState,
+    x: f32,
+    y: f32,
+    pin_txt: &str,
+    ip_txt: &str,
+) -> Option<SideEffect> {
     if pt_in(st.client_rect, x, y) {
         st.dragging_client = true;
         st.client_drag_pt = (x, y);
@@ -1628,9 +1838,20 @@ fn process_click(st: &mut SettingsUiState, x: f32, y: f32, pin_txt: &str, ip_txt
                 })
             }
         }
-        BTN_CLEAR_PEERS => {
-            st.cfg.paired_peers.clear();
-            Some(SideEffect::SaveConfig(st.cfg.clone()))
+        BTN_CLEAR_PEERS => Some(SideEffect::ClearPeers),
+        BTN_PEER_ACT_0 | BTN_PEER_ACT_1 => {
+            let idx = (hit - BTN_PEER_ACT_0) as usize;
+            let p = st.peers.get(idx)?;
+            if p.state == "connected" {
+                Some(SideEffect::DisconnectPeer)
+            } else {
+                Some(SideEffect::ConnectPeer(p.id.clone()))
+            }
+        }
+        BTN_PEER_DEL_0 | BTN_PEER_DEL_1 => {
+            let idx = (hit - BTN_PEER_DEL_0) as usize;
+            let p = st.peers.get(idx)?;
+            Some(SideEffect::ForgetPeer(p.id.clone()))
         }
         BTN_CODEC_AUTO => {
             st.cfg.codec_mode = CodecPreference::AutoHybrid;
@@ -1664,6 +1885,10 @@ fn process_click(st: &mut SettingsUiState, x: f32, y: f32, pin_txt: &str, ip_txt
             st.cfg.game_mode_rel = !st.cfg.game_mode_rel;
             None
         }
+        BTN_AUTO_CONNECT => {
+            st.cfg.auto_connect = !st.cfg.auto_connect;
+            Some(SideEffect::SetAutoConnect(st.cfg.auto_connect))
+        }
         BTN_AUTOSTART => {
             if st.busy_action {
                 return None;
@@ -1695,7 +1920,20 @@ fn process_click(st: &mut SettingsUiState, x: f32, y: f32, pin_txt: &str, ip_txt
             st.toast_is_ok = true;
             Some(SideEffect::SetupFirewall)
         }
-        BTN_INSTALL_VDD => Some(SideEffect::InstallVdd),
+        BTN_INSTALL_VDD => {
+            if st.cfg.is_client() {
+                st.toast = "Virtual Display Driver is only needed on the Server PC.".into();
+                st.toast_is_ok = false;
+                return None;
+            }
+            if st.busy_action {
+                return None;
+            }
+            st.busy_action = true;
+            st.toast = "Installing MttVDD Virtual Display Driver (check UAC prompt)...".into();
+            st.toast_is_ok = true;
+            Some(SideEffect::InstallVdd)
+        }
         BTN_SAVE => {
             st.cfg.peer_ip_override = ip_txt.to_string();
             Some(SideEffect::SaveConfig(st.cfg.clone()))
@@ -1757,36 +1995,50 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == TIMER_STATUS => {
-            let s = send_ipc_command("GET_STATUS");
-            if let Ok(line) = s {
-                UI_STATE.with(|cell| {
-                    if let Ok(mut b) = cell.try_borrow_mut()
-                        && let Some(st) = b.as_mut()
-                    {
+            let status_res = send_ipc_command("GET_STATUS");
+            let peers_res = send_ipc_command("GET_PEERS").map(|s| parse_peers_ipc(&s));
+            UI_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    if let Ok(line) = status_res {
                         st.status_line = line;
-                        unsafe {
-                            let _ = InvalidateRect(Some(hwnd), None, false);
-                        }
                     }
-                });
-            }
+                    if let Ok(list) = peers_res {
+                        st.peers = list;
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_APP_ACTION_DONE => {
             let res = ASYNC_RESULT.lock().ok().and_then(|mut g| g.take());
             let auto_now = is_autostart_enabled();
+            let pref = UI_STATE
+                .with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|b| b.as_ref().map(|s| s.cfg.preferred_virtual_monitor.clone()))
+                })
+                .unwrap_or_default();
+            let new_vdd_label = detect_vdd_label(&pref);
             UI_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut()
                     && let Some(st) = b.as_mut()
                 {
                     st.busy_action = false;
-                    if let Some((txt, refresh_auto)) = res {
+                    if let Some((txt, kind)) = res {
                         st.toast = txt;
                         st.toast_is_ok = !st.toast.contains("cancelled") && !st.toast.contains("failed");
-                        if refresh_auto {
+                        if kind == ACTION_AUTOSTART {
                             st.autostart_on = auto_now;
                             st.cfg.auto_start = auto_now;
-                            let _ = st.cfg.save();
+                            let _ = st.cfg.save_preserving_peers();
+                        } else if kind == ACTION_VDD {
+                            st.vdd_label = new_vdd_label;
                         }
                     }
                     unsafe {
@@ -1812,18 +2064,16 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             let (is_hand, is_drag, in_client) = UI_STATE
                 .with(|cell| {
-                    cell.try_borrow()
-                        .ok()
-                        .and_then(|b| {
-                            b.as_ref().map(|st| {
-                                let x = pt.x as f32 / st.scale;
-                                let y = pt.y as f32 / st.scale;
-                                let in_c = x >= 0.0 && y >= 0.0 && x <= LOGICAL_W && y <= LOGICAL_H;
-                                let drag = pt_in(st.client_rect, x, y);
-                                let hand = st.hits.iter().any(|h| pt_in(h.rect, x, y));
-                                (hand, drag, in_c)
-                            })
+                    cell.try_borrow().ok().and_then(|b| {
+                        b.as_ref().map(|st| {
+                            let x = pt.x as f32 / st.scale;
+                            let y = pt.y as f32 / st.scale;
+                            let in_c = x >= 0.0 && y >= 0.0 && x <= LOGICAL_W && y <= LOGICAL_H;
+                            let drag = pt_in(st.client_rect, x, y);
+                            let hand = st.hits.iter().any(|h| pt_in(h.rect, x, y));
+                            (hand, drag, in_c)
                         })
+                    })
                 })
                 .unwrap_or((false, false, false));
             if in_client && (is_drag || is_hand) {
@@ -1837,7 +2087,6 @@ unsafe extern "system" fn settings_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_LBUTTONDOWN => {
-            // Read child edits BEFORE borrowing UI_STATE
             let (pin_hwnd, ip_hwnd) = UI_STATE
                 .with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().map(|s| (s.pin_edit, s.ip_edit))))
                 .unwrap_or_default();
@@ -1946,7 +2195,6 @@ unsafe extern "system" fn settings_wnd_proc(
                     st.dragging_client = false;
                     let x = (lparam.0 & 0xFFFF) as i16 as f32 / st.scale;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / st.scale;
-                    // Snap relative to Server monitor center (221, 222)
                     let dx = x - 221.0;
                     let dy = y - 222.0;
                     if dx.abs() >= dy.abs() {

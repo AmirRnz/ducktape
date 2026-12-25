@@ -1,10 +1,9 @@
 use crate::engine::SharedTelemetry;
 use crate::os_setup::{
-    install_autostart_easy, is_autostart_enabled, setup_firewall_easy, spawn_ipc_server,
-    uninstall_autostart_easy,
+    install_autostart_easy, install_vdd_easy, is_autostart_enabled, log_event, setup_firewall_easy,
+    spawn_ipc_server, uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
-use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -17,11 +16,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::PCWSTR;
 
@@ -39,6 +38,9 @@ const IDM_INSTALL_VDD: usize = 1007;
 const IDM_AUTOSTART: usize = 1008;
 const IDM_FIREWALL: usize = 1009;
 const IDM_RELEASE_INPUT: usize = 1010;
+const IDM_DISCONNECT: usize = 1011;
+const IDM_AUTO_CONNECT: usize = 1012;
+const IDM_CONNECT_PEER_BASE: usize = 1200;
 const IDM_EXIT: usize = 1099;
 
 struct TrayCtx {
@@ -46,6 +48,7 @@ struct TrayCtx {
     hwnd: HWND,
     nid: NOTIFYICONDATAW,
     wm_taskbar_created: u32,
+    menu_peer_ids: Vec<String>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -65,35 +68,16 @@ fn spawn_self_with_arg(arg: &str) {
     }
 }
 
-fn spawn_vdd_script() {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        for _ in 0..4 {
-            let cand = dir.join("scripts").join("install-vdd.ps1");
-            if cand.exists() {
-                let _ = Command::new("powershell.exe")
-                    .creation_flags(0x0000_0010)
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                    .arg(cand)
-                    .spawn();
-                return;
-            }
-            if !dir.pop() {
-                break;
-            }
-        }
+fn show_toast_box(title: &str, msg: &str, is_err: bool) {
+    let w_title = wide(title);
+    let w_msg = wide(msg);
+    let flags = MB_OK | if is_err { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe {
+        let _ = MessageBoxW(None, PCWSTR(w_msg.as_ptr()), PCWSTR(w_title.as_ptr()), flags);
     }
-    let _ = Command::new("powershell.exe")
-        .args([
-            "-NoExit",
-            "-Command",
-            "Write-Host 'Run scripts\\install-vdd.ps1 from the DuckTape folder or winget install Parsec.ParsecVDD'",
-        ])
-        .spawn();
 }
 
 pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
-    // Spawn background engine & IPC server
     let eng_state = Arc::clone(&state);
     let eng_thread = std::thread::Builder::new()
         .name("ducktape-engine".into())
@@ -103,8 +87,6 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
     let ipc_state = Arc::clone(&state);
     let ipc_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ipc_stop_clone = Arc::clone(&ipc_stop);
-    let mut tray_hwnd_holder: Option<HWND> = None;
-    let _ = &mut tray_hwnd_holder;
 
     let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let cls_name = wide("DuckTapeTrayWnd");
@@ -143,6 +125,7 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
         let arg = parts.next().unwrap_or("").trim();
         match cmd {
             "GET_STATUS" => ipc_state.format_status_line(),
+            "GET_PEERS" => ipc_state.format_peers_response(),
             "RELOAD_CONFIG" => {
                 let new_cfg = crate::config::AppConfig::load_or_create();
                 ipc_state
@@ -152,12 +135,91 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
                 ipc_state.reload_flag.store(true, Ordering::Release);
                 "OK".into()
             }
+            "SET_AUTO_CONNECT" => {
+                let en = arg == "1" || arg.eq_ignore_ascii_case("true");
+                {
+                    let mut cfg = ipc_state.config.lock().unwrap();
+                    cfg.auto_connect = en;
+                    let _ = cfg.save();
+                }
+                if en {
+                    ipc_state.manual_disconnect.store(false, Ordering::Release);
+                    *ipc_state.manual_target_peer.lock().unwrap() = None;
+                    ipc_state.wake_discovery_flag.store(true, Ordering::Release);
+                }
+                log_event(&format!("Auto-Connect set to {en}"));
+                "OK".into()
+            }
+            "CONNECT_PEER" => {
+                if arg.is_empty() {
+                    return "ERR:MISSING_PEER_ID".into();
+                }
+                ipc_state.manual_disconnect.store(false, Ordering::Release);
+                *ipc_state.manual_target_peer.lock().unwrap() = Some(arg.to_string());
+                let cur_id = ipc_state.connected_peer_id.lock().unwrap().clone();
+                if ipc_state.linked.load(Ordering::Acquire)
+                    && cur_id.as_deref().is_none_or(|c| !c.eq_ignore_ascii_case(arg))
+                {
+                    ipc_state
+                        .force_disconnect_flag
+                        .store(true, Ordering::Release);
+                } else {
+                    ipc_state.wake_discovery_flag.store(true, Ordering::Release);
+                }
+                log_event(&format!("Manual connect requested -> {arg}"));
+                "OK".into()
+            }
+            "DISCONNECT" => {
+                ipc_state.manual_disconnect.store(true, Ordering::Release);
+                *ipc_state.manual_target_peer.lock().unwrap() = None;
+                if ipc_state.linked.load(Ordering::Acquire) {
+                    ipc_state
+                        .force_disconnect_flag
+                        .store(true, Ordering::Release);
+                }
+                log_event("Manual disconnect -> Standby");
+                "OK".into()
+            }
+            "FORGET_PEER" => {
+                if arg.is_empty() {
+                    return "ERR:MISSING_PEER_ID".into();
+                }
+                {
+                    let mut cfg = ipc_state.config.lock().unwrap();
+                    cfg.remove_peer(arg);
+                    let _ = cfg.save();
+                }
+                let cur_id = ipc_state.connected_peer_id.lock().unwrap().clone();
+                if cur_id
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(arg))
+                {
+                    ipc_state
+                        .force_disconnect_flag
+                        .store(true, Ordering::Release);
+                }
+                "OK".into()
+            }
+            "CLEAR_PEERS" => {
+                {
+                    let mut cfg = ipc_state.config.lock().unwrap();
+                    cfg.paired_peers.clear();
+                    let _ = cfg.save();
+                }
+                *ipc_state.manual_target_peer.lock().unwrap() = None;
+                ipc_state
+                    .force_disconnect_flag
+                    .store(true, Ordering::Release);
+                "OK".into()
+            }
             "START_PAIR" => {
                 let pin = if arg.is_empty() {
                     generate_pairing_pin()
                 } else {
                     arg.to_string()
                 };
+                ipc_state.manual_disconnect.store(false, Ordering::Release);
+                *ipc_state.manual_target_peer.lock().unwrap() = None;
                 *ipc_state.pairing_pin.lock().unwrap() = Some(pin.clone());
                 ipc_state.wake_discovery_flag.store(true, Ordering::Release);
                 format!("PIN:{pin}")
@@ -216,12 +278,14 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
     nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     copy_tip(&mut nid.szTip, "DuckTape — Starting...");
 
-    let wm_taskbar_created = unsafe { RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())) };
+    let wm_taskbar_created =
+        unsafe { RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())) };
     let ctx = Box::new(TrayCtx {
         state: Arc::clone(&state),
         hwnd,
         nid,
         wm_taskbar_created,
+        menu_peer_ids: Vec::new(),
     });
     let ctx_ptr = Box::into_raw(ctx);
     unsafe {
@@ -284,9 +348,9 @@ unsafe extern "system" fn tray_wnd_proc(
                 let awake = ctx.state.video_awake.load(Ordering::Relaxed);
                 let fps = ctx.state.fps.load(Ordering::Relaxed);
                 if awake {
-                    format!("DuckTape — {peer} ({rtt_ms:.1}ms | {fps} FPS)")
+                    format!("DuckTape — {peer} ({rtt_ms:.1} ms | {fps} FPS)")
                 } else {
-                    format!("DuckTape — {peer} ({rtt_ms:.1}ms | KVM Ready)")
+                    format!("DuckTape — {peer} ({rtt_ms:.1} ms | KVM Ready)")
                 }
             } else {
                 let st = ctx.state.status_text.lock().unwrap().clone();
@@ -303,9 +367,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 && !ctx_ptr.is_null()
             {
                 let ctx = unsafe { &mut *ctx_ptr };
-                ctx.state
-                    .wake_discovery_flag
-                    .store(true, Ordering::Release);
+                ctx.state.wake_discovery_flag.store(true, Ordering::Release);
             }
             LRESULT(1)
         }
@@ -322,10 +384,55 @@ unsafe extern "system" fn tray_wnd_proc(
         WM_COMMAND if !ctx_ptr.is_null() => {
             let ctx = unsafe { &mut *ctx_ptr };
             let id = wparam.0 & 0xFFFF;
+            if (IDM_CONNECT_PEER_BASE..IDM_CONNECT_PEER_BASE + 32).contains(&id) {
+                let idx = id - IDM_CONNECT_PEER_BASE;
+                if let Some(peer_hex) = ctx.menu_peer_ids.get(idx).cloned() {
+                    ctx.state.manual_disconnect.store(false, Ordering::Release);
+                    *ctx.state.manual_target_peer.lock().unwrap() = Some(peer_hex.clone());
+                    let cur_id = ctx.state.connected_peer_id.lock().unwrap().clone();
+                    if ctx.state.linked.load(Ordering::Acquire)
+                        && cur_id
+                            .as_deref()
+                            .is_none_or(|c| !c.eq_ignore_ascii_case(&peer_hex))
+                    {
+                        ctx.state
+                            .force_disconnect_flag
+                            .store(true, Ordering::Release);
+                    } else {
+                        ctx.state.wake_discovery_flag.store(true, Ordering::Release);
+                    }
+                    log_event(&format!("Tray connect selected -> {peer_hex}"));
+                }
+                return LRESULT(0);
+            }
             match id {
                 IDM_SETTINGS => spawn_self_with_arg("--settings"),
+                IDM_DISCONNECT => {
+                    ctx.state.manual_disconnect.store(true, Ordering::Release);
+                    *ctx.state.manual_target_peer.lock().unwrap() = None;
+                    if ctx.state.linked.load(Ordering::Acquire) {
+                        ctx.state
+                            .force_disconnect_flag
+                            .store(true, Ordering::Release);
+                    }
+                }
+                IDM_AUTO_CONNECT => {
+                    let en = {
+                        let mut cfg = ctx.state.config.lock().unwrap();
+                        cfg.auto_connect = !cfg.auto_connect;
+                        let _ = cfg.save();
+                        cfg.auto_connect
+                    };
+                    if en {
+                        ctx.state.manual_disconnect.store(false, Ordering::Release);
+                        *ctx.state.manual_target_peer.lock().unwrap() = None;
+                        ctx.state.wake_discovery_flag.store(true, Ordering::Release);
+                    }
+                }
                 IDM_PAIR => {
                     let pin = generate_pairing_pin();
+                    ctx.state.manual_disconnect.store(false, Ordering::Release);
+                    *ctx.state.manual_target_peer.lock().unwrap() = None;
                     *ctx.state.pairing_pin.lock().unwrap() = Some(pin.clone());
                     ctx.state.wake_discovery_flag.store(true, Ordering::Release);
                     let body = wide(&format!(
@@ -333,7 +440,7 @@ unsafe extern "system" fn tray_wnd_proc(
                     ));
                     let cap = wide("DuckTape — Pair Device");
                     unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                        let _ = MessageBoxW(
                             Some(hwnd),
                             PCWSTR(body.as_ptr()),
                             PCWSTR(cap.as_ptr()),
@@ -352,16 +459,29 @@ unsafe extern "system" fn tray_wnd_proc(
                     let _ = cfg.save();
                     ctx.state.reload_flag.store(true, Ordering::Release);
                 }
-                IDM_INSTALL_VDD => spawn_vdd_script(),
+                IDM_INSTALL_VDD => {
+                    std::thread::spawn(|| match install_vdd_easy() {
+                        Ok(m) => show_toast_box("Virtual Display Driver", &m, false),
+                        Err(e) => show_toast_box("Virtual Display Driver", &e, true),
+                    });
+                }
                 IDM_AUTOSTART => {
-                    if is_autostart_enabled() {
-                        let _ = uninstall_autostart_easy();
-                    } else {
-                        let _ = install_autostart_easy();
-                    }
+                    std::thread::spawn(|| {
+                        let res = if is_autostart_enabled() {
+                            uninstall_autostart_easy()
+                        } else {
+                            install_autostart_easy()
+                        };
+                        if let Err(e) = res {
+                            show_toast_box("Auto-Start", &e, true);
+                        }
+                    });
                 }
                 IDM_FIREWALL => {
-                    let _ = setup_firewall_easy();
+                    std::thread::spawn(|| match setup_firewall_easy() {
+                        Ok(m) => show_toast_box("Firewall Rules", &m, false),
+                        Err(e) => show_toast_box("Firewall Rules", &e, true),
+                    });
                 }
                 IDM_RELEASE_INPUT => ctx.state.force_release_flag.store(true, Ordering::Release),
                 IDM_EXIT => {
@@ -380,18 +500,19 @@ unsafe extern "system" fn tray_wnd_proc(
     }
 }
 
-fn show_context_menu(ctx: &TrayCtx) {
+fn show_context_menu(ctx: &mut TrayCtx) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
         let linked = ctx.state.linked.load(Ordering::Relaxed);
+        let peer = ctx.state.peer_name.lock().unwrap().clone();
         let status_label = if linked {
-            let peer = ctx.state.peer_name.lock().unwrap().clone();
             let rtt = ctx.state.rtt_us.load(Ordering::Relaxed) as f32 / 1000.0;
-            format!("Linked: {peer} ({rtt:.1} ms)")
+            format!("Connected: {peer} ({rtt:.1} ms)")
         } else {
-            "Status: Searching for peer...".into()
+            let st = ctx.state.status_text.lock().unwrap().clone();
+            format!("Status: {st}")
         };
         let _ = AppendMenuW(
             menu,
@@ -399,6 +520,82 @@ fn show_context_menu(ctx: &TrayCtx) {
             IDM_STATUS,
             PCWSTR(wide(&status_label).as_ptr()),
         );
+        if linked {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_DISCONNECT,
+                PCWSTR(wide(&format!("Disconnect ({peer})")).as_ptr()),
+            );
+        }
+
+        // Submenu listing every saved device with live status + exclusive connect action
+        ctx.menu_peer_ids.clear();
+        if let Ok(sub) = CreatePopupMenu() {
+            let peers_raw = ctx.state.format_peers_response();
+            let mut count = 0usize;
+            for line in peers_raw.lines() {
+                let mut cols = line.split('|');
+                if cols.next() != Some("PEER") {
+                    continue;
+                }
+                let (Some(hex), Some(name), Some(ip), _, Some(state)) =
+                    (cols.next(), cols.next(), cols.next(), cols.next(), cols.next())
+                else {
+                    continue;
+                };
+                if count >= 32 {
+                    break;
+                }
+                let text = match state {
+                    "connected" => format!("\u{25CF} {name} (Connected)"),
+                    "online" if !ip.is_empty() => format!("\u{25CF} {name} (Online · {ip})"),
+                    "online" => format!("\u{25CF} {name} (Online)"),
+                    _ => format!("\u{25CB} {name} (Offline)"),
+                };
+                let flags = if state == "connected" {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(
+                    sub,
+                    flags,
+                    IDM_CONNECT_PEER_BASE + count,
+                    PCWSTR(wide(&text).as_ptr()),
+                );
+                ctx.menu_peer_ids.push(hex.to_string());
+                count += 1;
+            }
+            if count == 0 {
+                let _ = AppendMenuW(
+                    sub,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    PCWSTR(wide("No paired devices yet").as_ptr()),
+                );
+            }
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_POPUP,
+                sub.0 as usize,
+                PCWSTR(wide("Connect to Device").as_ptr()),
+            );
+        }
+
+        let auto_conn_on = ctx.state.config.lock().unwrap().auto_connect;
+        let ac_flags = if auto_conn_on {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            ac_flags,
+            IDM_AUTO_CONNECT,
+            PCWSTR(wide("Auto-Connect Paired Devices").as_ptr()),
+        );
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(
             menu,
@@ -472,7 +669,15 @@ fn show_context_menu(ctx: &TrayCtx) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(ctx.hwnd);
-        let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), ctx.hwnd, None);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            Some(0),
+            ctx.hwnd,
+            None,
+        );
         let _ = PostMessageW(Some(ctx.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
     }

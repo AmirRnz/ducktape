@@ -1,9 +1,22 @@
 use crate::config::AppConfig;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE, HLOCAL,
+    INVALID_HANDLE_VALUE, LocalFree,
+};
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenElevation,
+};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
     ReadFile, WriteFile,
@@ -17,7 +30,7 @@ use windows::Win32::System::Registry::{
     RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+    CreateMutexW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
 };
 use windows::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
@@ -25,10 +38,93 @@ use windows::core::PCWSTR;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\DuckTapeIPC";
 const TASK_NAME: &str = "DuckTapeAutoStart";
+const SINGLE_INSTANCE_MUTEX: &str = "Local\\DuckTapeDaemonSingleInstance";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const MAX_LOG_BYTES: u64 = 256 * 1024;
+
+static LOG_LOCK: Mutex<()> = Mutex::new(());
 
 fn current_exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ducktape.exe"))
+}
+
+pub fn default_vdd_dir() -> PathBuf {
+    current_exe_path()
+        .parent()
+        .map(|p| p.join("vdd"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\DuckTape\vdd"))
+}
+
+fn format_utc_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let h = rem / 3600;
+    let m = (rem % 3600) / 60;
+    let s = rem % 60;
+    // Civil date conversion from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let yr = y + i64::from(mo <= 2);
+    format!("{yr:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+pub fn log_event(msg: &str) {
+    let Ok(_guard) = LOG_LOCK.lock() else {
+        return;
+    };
+    let dir = AppConfig::config_dir();
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join("ducktape.log");
+    if let Ok(meta) = fs::metadata(&path)
+        && meta.len() >= MAX_LOG_BYTES
+    {
+        let backup = dir.join("ducktape.log.1");
+        let _ = fs::remove_file(&backup);
+        let _ = fs::rename(&path, &backup);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} | {msg}", format_utc_now());
+    }
+}
+
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    let wname: Vec<u16> = SINGLE_INSTANCE_MUTEX
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let Ok(h) = CreateMutexW(None, false, PCWSTR(wname.as_ptr())) else {
+            return None;
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            return None;
+        }
+        Some(SingleInstanceGuard(h))
+    }
 }
 
 fn xml_escape(s: &str) -> String {
@@ -103,12 +199,12 @@ pub fn install_autostart() -> Result<String, String> {
     );
 
     let xml_path = AppConfig::config_dir().join("autostart_task.xml");
-    let _ = std::fs::create_dir_all(AppConfig::config_dir());
+    let _ = fs::create_dir_all(AppConfig::config_dir());
     let utf16: Vec<u16> = std::iter::once(0xFEFFu16)
         .chain(xml.encode_utf16())
         .collect();
     let bytes: Vec<u8> = utf16.iter().flat_map(|w| w.to_le_bytes()).collect();
-    std::fs::write(&xml_path, bytes).map_err(|e| format!("write task xml: {e}"))?;
+    fs::write(&xml_path, bytes).map_err(|e| format!("write task xml: {e}"))?;
 
     let out = Command::new("schtasks.exe")
         .creation_flags(CREATE_NO_WINDOW)
@@ -128,8 +224,7 @@ pub fn install_autostart() -> Result<String, String> {
         return Ok("Registered Task Scheduler logon task (battery-safe, infinite runtime)".into());
     }
 
-    // Fallback to HKCU Run key if schtasks lacked HighestAvailable permission
-    set_hkcu_run_entry(Some(&format!("\"{exe_str}\"")))?;
+    set_hkcu_run_entry(Some(&format!("\"{exe_str}\" --silent")))?;
     Ok("Registered HKCU\\...\\Run auto-start entry".into())
 }
 
@@ -201,8 +296,7 @@ fn set_hkcu_run_entry(val: Option<&str>) -> Result<(), String> {
         let res = match val {
             Some(v) => {
                 let w: Vec<u16> = v.encode_utf16().chain(std::iter::once(0)).collect();
-                let bytes =
-                    std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 2);
+                let bytes = std::slice::from_raw_parts(w.as_ptr().cast::<u8>(), w.len() * 2);
                 RegSetValueExW(hk, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
             }
             None => RegDeleteValueW(hk, PCWSTR(val_name.as_ptr())),
@@ -218,26 +312,16 @@ pub fn setup_firewall_rules() -> Result<String, String> {
     let exe = current_exe_path();
     let exe_str = exe.to_string_lossy().to_string();
 
-    let cmds = [
-        vec![
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            "name=DuckTape-UDP",
-        ],
-        vec![
-            "advfirewall",
-            "firewall",
-            "delete",
-            "rule",
-            "name=DuckTape-TCP",
-        ],
-    ];
-    for args in cmds {
+    for rule in ["DuckTape-UDP", "DuckTape-TCP"] {
         let _ = Command::new("netsh.exe")
             .creation_flags(CREATE_NO_WINDOW)
-            .args(args)
+            .args([
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                &format!("name={rule}"),
+            ])
             .output();
     }
 
@@ -311,7 +395,11 @@ pub fn is_running_elevated() -> bool {
 pub fn run_self_elevated(args: &str, ok_msg: &str) -> Result<String, String> {
     let exe = current_exe_path();
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file: Vec<u16> = exe.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let file: Vec<u16> = exe
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     let params: Vec<u16> = args.encode_utf16().chain(std::iter::once(0)).collect();
 
     let mut sei = SHELLEXECUTEINFOW {
@@ -328,12 +416,12 @@ pub fn run_self_elevated(args: &str, ok_msg: &str) -> Result<String, String> {
         ShellExecuteExW(&mut sei)
             .map_err(|_| "UAC permission was cancelled or denied".to_string())?;
         if !sei.hProcess.is_invalid() {
-            let _ = WaitForSingleObject(sei.hProcess, 15_000);
+            let _ = WaitForSingleObject(sei.hProcess, 45_000);
             let mut code = 1u32;
             let _ = GetExitCodeProcess(sei.hProcess, &mut code);
             let _ = CloseHandle(sei.hProcess);
             if code != 0 {
-                return Err("Elevated setup action failed".into());
+                return Err(format!("Elevated setup action '{args}' failed (exit {code})"));
             }
         }
     }
@@ -346,7 +434,7 @@ pub fn install_autostart_easy() -> Result<String, String> {
     } else {
         run_self_elevated(
             "--install-autostart",
-            "Auto-start enabled with elevated Task Scheduler privileges!",
+            "Auto-start enabled with elevated Task Scheduler privileges.",
         )
         .or_else(|_| install_autostart())
     }
@@ -367,8 +455,28 @@ pub fn setup_firewall_easy() -> Result<String, String> {
     } else {
         run_self_elevated(
             "--setup-firewall",
-            "Added LocalSubnet UDP/TCP firewall rules for Private & Public profiles!",
+            "Added LocalSubnet UDP/TCP firewall rules for Private & Public profiles.",
         )
+    }
+}
+
+pub fn install_vdd_easy() -> Result<String, String> {
+    let dir = default_vdd_dir();
+    if is_running_elevated() {
+        ducktape_video::vdd::install_mtt_vdd(&dir)
+    } else {
+        run_self_elevated(
+            "--install-vdd",
+            "Virtual Display Driver installed and active!",
+        )
+    }
+}
+
+pub fn uninstall_vdd_easy() -> Result<String, String> {
+    if is_running_elevated() {
+        ducktape_video::vdd::uninstall_mtt_vdd()
+    } else {
+        run_self_elevated("--uninstall-vdd", "Virtual Display Driver removed.")
     }
 }
 
@@ -390,7 +498,7 @@ pub fn send_ipc_command(cmd: &str) -> Result<String, String> {
         let line = format!("{cmd}\n");
         let _ = WriteFile(h, Some(line.as_bytes()), Some(&mut written), None);
 
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 8192];
         let mut read_n = 0u32;
         let _ = ReadFile(h, Some(&mut buf), Some(&mut read_n), None);
         let _ = CloseHandle(h);
@@ -405,29 +513,56 @@ where
     F: Fn(&str) -> String + Send + Sync + 'static,
 {
     let wname: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    // Allow Authenticated Users (AU) to talk to an elevated daemon pipe without Access Denied.
+    let sddl: Vec<u16> = "D:(A;;GRGW;;;AU)(A;;GA;;;BA)(A;;GA;;;SY)\0"
+        .encode_utf16()
+        .collect();
     std::thread::Builder::new()
         .name("ducktape-ipc".into())
         .spawn(move || {
             while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                let mut sd = PSECURITY_DESCRIPTOR::default();
+                let has_sd = unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        PCWSTR(sddl.as_ptr()),
+                        SDDL_REVISION_1,
+                        &mut sd,
+                        None,
+                    )
+                    .is_ok()
+                };
+                let sa = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd.0,
+                    bInheritHandle: false.into(),
+                };
+
                 let h: HANDLE = unsafe {
                     CreateNamedPipeW(
                         PCWSTR(wname.as_ptr()),
                         PIPE_ACCESS_DUPLEX,
                         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                        4,
-                        2048,
-                        2048,
+                        8,
+                        8192,
+                        8192,
                         200,
-                        None,
+                        if has_sd { Some(&sa) } else { None },
                     )
                 };
+                if has_sd && !sd.is_invalid() {
+                    unsafe {
+                        let _ = LocalFree(Some(HLOCAL(sd.0)));
+                    }
+                }
                 if h == INVALID_HANDLE_VALUE || h.is_invalid() {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                     continue;
                 }
-                let connected = unsafe { ConnectNamedPipe(h, None).is_ok() };
+                let connected = unsafe {
+                    ConnectNamedPipe(h, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED
+                };
                 if connected {
-                    let mut buf = [0u8; 1024];
+                    let mut buf = [0u8; 2048];
                     let mut read_n = 0u32;
                     if unsafe { ReadFile(h, Some(&mut buf), Some(&mut read_n), None) }.is_ok() {
                         let req = String::from_utf8_lossy(&buf[..read_n as usize]);
@@ -436,6 +571,9 @@ where
                         let mut out = resp.into_bytes();
                         out.push(b'\n');
                         let _ = unsafe { WriteFile(h, Some(&out), Some(&mut wr), None) };
+                        let _ = unsafe {
+                            windows::Win32::Storage::FileSystem::FlushFileBuffers(h)
+                        };
                     }
                     unsafe {
                         let _ = DisconnectNamedPipe(h);

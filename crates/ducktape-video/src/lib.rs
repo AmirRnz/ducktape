@@ -178,7 +178,7 @@ impl HybridVideoEncoder {
         }
 
         self.tile_gen = self.tile_gen.wrapping_add(1);
-        let (codec, payload) = self.tile_enc.encode_frame(
+        let (mut codec, mut payload) = self.tile_enc.encode_frame(
             bgra,
             usize::from(self.width) * 4,
             moves,
@@ -186,6 +186,30 @@ impl HybridVideoEncoder {
             force_keyframe,
             motion_lite,
         );
+        // Keep AutoHybrid keyframes compact (<= 200 RS-FEC shards) so Wi-Fi wakes reliably,
+        // then follow up with a 4:4:4 lossless refinement pass once motion settles.
+        if force_keyframe
+            && !motion_lite
+            && self.pref == CodecPreference::AutoHybrid
+            && payload.len() > 200 * 1126
+        {
+            self.tile_enc.invalidate();
+            let (mc, mp) = self.tile_enc.encode_frame(
+                bgra,
+                usize::from(self.width) * 4,
+                &[],
+                dirty,
+                true,
+                true,
+            );
+            if !mp.is_empty() && mp.len() < payload.len() {
+                codec = mc;
+                payload = mp;
+                self.was_in_motion = true;
+                self.refinement_pending = true;
+                self.last_motion_at = Instant::now();
+            }
+        }
         if payload.is_empty() {
             return None;
         }
