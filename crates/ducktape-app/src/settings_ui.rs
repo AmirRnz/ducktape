@@ -1,12 +1,12 @@
-use crate::config::{AppConfig, DisplayMode};
+use crate::config::AppConfig;
 use crate::os_setup::{
-    install_autostart_easy, install_vdd_easy, is_autostart_enabled, send_ipc_command,
-    setup_firewall_easy, uninstall_autostart_easy,
+    install_autostart_easy, is_autostart_enabled, send_ipc_command, setup_firewall_easy,
+    uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
 use ducktape_protocol::MonitorEdge;
 use ducktape_video::CodecPreference;
-use ducktape_video::vdd::pick_primary_and_virtual;
+use ducktape_video::display::primary_monitor;
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -73,7 +73,6 @@ static ASYNC_RESULT: Mutex<Option<(String, u8)>> = Mutex::new(None);
 
 const ACTION_NONE: u8 = 0;
 const ACTION_AUTOSTART: u8 = 1;
-const ACTION_VDD: u8 = 2;
 
 fn pt2(x: f32, y: f32) -> Vector2 {
     Vector2 { X: x, Y: y }
@@ -104,17 +103,14 @@ const BTN_CODEC_H264: u32 = 8;
 const BTN_RATE_125: u32 = 9;
 const BTN_RATE_250: u32 = 10;
 const BTN_RATE_500: u32 = 11;
-const BTN_SMART_SLEEP: u32 = 12;
+const BTN_CLIPBOARD_SYNC: u32 = 12;
 const BTN_GAME_MODE: u32 = 13;
 const BTN_AUTO_CONNECT: u32 = 14;
 const BTN_AUTOSTART: u32 = 15;
 const BTN_WIFI_SHIELD: u32 = 16;
 const BTN_RESIST: u32 = 17;
 const BTN_FIREWALL: u32 = 18;
-const BTN_INSTALL_VDD: u32 = 19;
 const BTN_SAVE: u32 = 20;
-const BTN_MODE_SEAMLESS: u32 = 21;
-const BTN_MODE_MONITOR: u32 = 22;
 const BTN_PEER_ACT_0: u32 = 30;
 const BTN_PEER_ACT_1: u32 = 31;
 const BTN_PEER_DEL_0: u32 = 40;
@@ -131,7 +127,6 @@ enum SideEffect {
     ClearPeers,
     ToggleAutostart(bool),
     SetupFirewall,
-    InstallVdd,
 }
 
 struct SettingsUiState {
@@ -144,7 +139,7 @@ struct SettingsUiState {
     scale: f32,
     cfg: AppConfig,
     fingerprint: String,
-    vdd_label: String,
+    display_label: String,
     autostart_on: bool,
     status_line: String,
     peers: Vec<PeerUiRow>,
@@ -256,11 +251,13 @@ fn peers_from_cfg(cfg: &AppConfig) -> Vec<PeerUiRow> {
         .collect()
 }
 
-fn detect_vdd_label(pref: &str) -> String {
-    let (_, vmon) = pick_primary_and_virtual(Some(pref));
-    match vmon {
-        Some(m) => format!("Virtual display active ({}x{})", m.width, m.height),
-        None => "No virtual display driver (Window Teleport ready)".into(),
+fn detect_display_label() -> String {
+    match primary_monitor() {
+        Some(m) => format!(
+            "Primary {}x{} @ {}Hz · Zero-Driver App Sharing",
+            m.width, m.height, m.refresh_hz
+        ),
+        None => "Zero-Driver App Window Sharing".into(),
     }
 }
 
@@ -441,7 +438,7 @@ pub fn run_settings_window() {
 
     let cfg = AppConfig::load_or_create();
     let fingerprint = cfg.identity().fingerprint();
-    let vdd_label = detect_vdd_label(&cfg.preferred_virtual_monitor);
+    let display_label = detect_display_label();
     let autostart_on = is_autostart_enabled();
 
     let d2d_factory: ID2D1Factory =
@@ -624,7 +621,7 @@ pub fn run_settings_window() {
             scale,
             cfg,
             fingerprint,
-            vdd_label,
+            display_label,
             autostart_on,
             status_line,
             peers,
@@ -907,7 +904,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            &format!("v0.3.0  ·  Device ID {}", st.fingerprint),
+            &format!("v0.4.0  ·  Device ID {}", st.fingerprint),
             D2D_RECT_F {
                 left: 86.0,
                 top: 44.0,
@@ -1327,7 +1324,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small_r,
-            &st.vdd_label,
+            &st.display_label,
             D2D_RECT_F {
                 left: 340.0,
                 top: 372.0,
@@ -1338,59 +1335,21 @@ fn render_ui(st: &mut SettingsUiState) {
         );
         rt.DrawLine(pt2(432.0, 402.0), pt2(432.0, 548.0), &b_border, 1.0, None);
 
-        // Left column: Display Mode, Video Codec, Mouse Rate, Smart-Sleep, Relative Mouse
-        draw_text(
-            &rt,
-            &st.font_body,
-            "Display Mode",
-            D2D_RECT_F {
-                left: 36.0,
-                top: 398.0,
-                right: 175.0,
-                bottom: 424.0,
-            },
-            &b_sub,
-        );
-        rt.FillRoundedRectangle(&rrect(178.0, 398.0, 412.0, 424.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(178.0, 398.0, 412.0, 424.0, 6.0), &b_border, 1.0, None);
-        let modes = [
-            (BTN_MODE_SEAMLESS, "Window (App)", DisplayMode::SeamlessWindow, 180.0, 294.0),
-            (BTN_MODE_MONITOR, "2nd Monitor", DisplayMode::ExtendedMonitor, 296.0, 410.0),
-        ];
-        for (mid, lbl, md, x0, x1) in modes {
-            let r = D2D_RECT_F {
-                left: x0,
-                top: 400.0,
-                right: x1,
-                bottom: 422.0,
-            };
-            let hov = push_hit(&mut st.hits, mid, r);
-            if st.cfg.display_mode == md {
-                rt.FillRoundedRectangle(&rrect(x0, 400.0, x1, 422.0, 4.0), &b_gold_soft);
-                rt.DrawRoundedRectangle(&rrect(x0, 400.0, x1, 422.0, 4.0), &b_gold, 1.0, None);
-                draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
-            } else {
-                if hov {
-                    rt.FillRoundedRectangle(&rrect(x0, 400.0, x1, 422.0, 4.0), &b_btn_hover);
-                }
-                draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
-            }
-        }
-
+        // Left column: Video Codec, Mouse Rate, Clipboard Sync, Relative Mouse
         draw_text(
             &rt,
             &st.font_body,
             "Video Codec",
             D2D_RECT_F {
                 left: 36.0,
-                top: 430.0,
+                top: 404.0,
                 right: 175.0,
-                bottom: 456.0,
+                bottom: 432.0,
             },
             &b_sub,
         );
-        rt.FillRoundedRectangle(&rrect(178.0, 430.0, 412.0, 456.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(178.0, 430.0, 412.0, 456.0, 6.0), &b_border, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(178.0, 404.0, 412.0, 432.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(178.0, 404.0, 412.0, 432.0, 6.0), &b_border, 1.0, None);
         let codecs = [
             (BTN_CODEC_AUTO, "Auto", CodecPreference::AutoHybrid, 180.0, 256.0),
             (BTN_CODEC_TILE, "Lossless", CodecPreference::DuckTileOnly, 257.0, 333.0),
@@ -1399,18 +1358,18 @@ fn render_ui(st: &mut SettingsUiState) {
         for (cid, lbl, pref, x0, x1) in codecs {
             let r = D2D_RECT_F {
                 left: x0,
-                top: 432.0,
+                top: 406.0,
                 right: x1,
-                bottom: 454.0,
+                bottom: 430.0,
             };
             let hov = push_hit(&mut st.hits, cid, r);
             if st.cfg.codec_mode == pref {
-                rt.FillRoundedRectangle(&rrect(x0, 432.0, x1, 454.0, 4.0), &b_gold_soft);
-                rt.DrawRoundedRectangle(&rrect(x0, 432.0, x1, 454.0, 4.0), &b_gold, 1.0, None);
+                rt.FillRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_gold_soft);
+                rt.DrawRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_gold, 1.0, None);
                 draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
             } else {
                 if hov {
-                    rt.FillRoundedRectangle(&rrect(x0, 432.0, x1, 454.0, 4.0), &b_btn_hover);
+                    rt.FillRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_btn_hover);
                 }
                 draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
             }
@@ -1423,14 +1382,14 @@ fn render_ui(st: &mut SettingsUiState) {
             "Mouse Rate",
             D2D_RECT_F {
                 left: 36.0,
-                top: 462.0,
+                top: 444.0,
                 right: 175.0,
-                bottom: 488.0,
+                bottom: 472.0,
             },
             &b_sub,
         );
-        rt.FillRoundedRectangle(&rrect(178.0, 462.0, 412.0, 488.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(178.0, 462.0, 412.0, 488.0, 6.0), &b_border, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(178.0, 444.0, 412.0, 472.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(178.0, 444.0, 412.0, 472.0, 6.0), &b_border, 1.0, None);
         let rates = [
             (BTN_RATE_125, "125 Hz", 125u32, 180.0, 256.0),
             (BTN_RATE_250, "250 Hz", 250u32, 257.0, 333.0),
@@ -1439,18 +1398,18 @@ fn render_ui(st: &mut SettingsUiState) {
         for (rid, lbl, hz, x0, x1) in rates {
             let r = D2D_RECT_F {
                 left: x0,
-                top: 464.0,
+                top: 446.0,
                 right: x1,
-                bottom: 486.0,
+                bottom: 470.0,
             };
             let hov = push_hit(&mut st.hits, rid, r);
             if st.cfg.input_rate_hz == hz {
-                rt.FillRoundedRectangle(&rrect(x0, 464.0, x1, 486.0, 4.0), &b_gold_soft);
-                rt.DrawRoundedRectangle(&rrect(x0, 464.0, x1, 486.0, 4.0), &b_gold, 1.0, None);
+                rt.FillRoundedRectangle(&rrect(x0, 446.0, x1, 470.0, 4.0), &b_gold_soft);
+                rt.DrawRoundedRectangle(&rrect(x0, 446.0, x1, 470.0, 4.0), &b_gold, 1.0, None);
                 draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
             } else {
                 if hov {
-                    rt.FillRoundedRectangle(&rrect(x0, 464.0, x1, 486.0, 4.0), &b_btn_hover);
+                    rt.FillRoundedRectangle(&rrect(x0, 446.0, x1, 470.0, 4.0), &b_btn_hover);
                 }
                 draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
             }
@@ -1459,23 +1418,23 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_body,
-            "Smart-Sleep Display (0% idle load)",
+            "Clipboard Sync (text & images)",
             D2D_RECT_F {
                 left: 36.0,
-                top: 494.0,
+                top: 484.0,
                 right: 350.0,
-                bottom: 518.0,
+                bottom: 510.0,
             },
             &b_sub,
         );
-        let sw_sleep = D2D_RECT_F {
+        let sw_clip = D2D_RECT_F {
             left: 366.0,
-            top: 495.0,
+            top: 485.0,
             right: 412.0,
-            bottom: 517.0,
+            bottom: 509.0,
         };
-        let hov_sleep = push_hit(&mut st.hits, BTN_SMART_SLEEP, sw_sleep);
-        draw_switch(&rt, sw_sleep, st.cfg.smart_sleep_vdd, hov_sleep, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
+        let hov_clip = push_hit(&mut st.hits, BTN_CLIPBOARD_SYNC, sw_clip);
+        draw_switch(&rt, sw_clip, st.cfg.clipboard_sync, hov_clip, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
 
         draw_text(
             &rt,
@@ -1483,7 +1442,7 @@ fn render_ui(st: &mut SettingsUiState) {
             "Relative Mouse (Games)",
             D2D_RECT_F {
                 left: 36.0,
-                top: 524.0,
+                top: 522.0,
                 right: 350.0,
                 bottom: 548.0,
             },
@@ -1491,7 +1450,7 @@ fn render_ui(st: &mut SettingsUiState) {
         );
         let sw_game = D2D_RECT_F {
             left: 366.0,
-            top: 525.0,
+            top: 523.0,
             right: 412.0,
             bottom: 547.0,
         };
@@ -1581,8 +1540,7 @@ fn render_ui(st: &mut SettingsUiState) {
         };
         draw_button(&mut st.hits, BTN_RESIST, 728.0, 492.0, 824.0, 518.0, &resist_txt, false);
 
-        draw_button(&mut st.hits, BTN_FIREWALL, 454.0, 523.0, 634.0, 550.0, "Configure Firewall", false);
-        draw_button(&mut st.hits, BTN_INSTALL_VDD, 644.0, 523.0, 824.0, 550.0, "Virtual Display Driver", false);
+        draw_button(&mut st.hits, BTN_FIREWALL, 454.0, 523.0, 824.0, 550.0, "Configure Firewall Rules (LAN)", false);
 
         // Footer bar
         if !st.toast.is_empty() {
@@ -1605,7 +1563,7 @@ fn render_ui(st: &mut SettingsUiState) {
             draw_text(
                 &rt,
                 &st.font_small,
-                "Shortcuts: Ctrl+Alt+Right (Send Window)  ·  Ctrl+Alt+Space (Toggle Display)  ·  Ctrl+Alt+Shift+R (Release)",
+                "Shortcuts: Ctrl+Alt+Right (Share Active Window)  ·  Ctrl+Alt+Shift+R (Release Input)",
                 D2D_RECT_F {
                     left: 22.0,
                     top: 568.0,
@@ -1832,9 +1790,6 @@ fn run_side_effect(hwnd: HWND, pin_edit: HWND, effect: SideEffect) {
         SideEffect::SetupFirewall => {
             spawn_async_action(hwnd, setup_firewall_easy, ACTION_NONE);
         }
-        SideEffect::InstallVdd => {
-            spawn_async_action(hwnd, install_vdd_easy, ACTION_VDD);
-        }
     }
 }
 
@@ -1893,14 +1848,6 @@ fn process_click(
             let p = st.peers.get(idx)?;
             Some(SideEffect::ForgetPeer(p.id.clone()))
         }
-        BTN_MODE_SEAMLESS => {
-            st.cfg.display_mode = DisplayMode::SeamlessWindow;
-            None
-        }
-        BTN_MODE_MONITOR => {
-            st.cfg.display_mode = DisplayMode::ExtendedMonitor;
-            None
-        }
         BTN_CODEC_AUTO => {
             st.cfg.codec_mode = CodecPreference::AutoHybrid;
             None
@@ -1925,8 +1872,8 @@ fn process_click(
             st.cfg.input_rate_hz = 500;
             None
         }
-        BTN_SMART_SLEEP => {
-            st.cfg.smart_sleep_vdd = !st.cfg.smart_sleep_vdd;
+        BTN_CLIPBOARD_SYNC => {
+            st.cfg.clipboard_sync = !st.cfg.clipboard_sync;
             None
         }
         BTN_GAME_MODE => {
@@ -1967,20 +1914,6 @@ fn process_click(
             st.toast = "Configuring firewall rules (check UAC prompt)...".into();
             st.toast_is_ok = true;
             Some(SideEffect::SetupFirewall)
-        }
-        BTN_INSTALL_VDD => {
-            if st.cfg.is_client() {
-                st.toast = "Virtual Display Driver is only needed on the Server PC.".into();
-                st.toast_is_ok = false;
-                return None;
-            }
-            if st.busy_action {
-                return None;
-            }
-            st.busy_action = true;
-            st.toast = "Installing MttVDD Virtual Display Driver (check UAC prompt)...".into();
-            st.toast_is_ok = true;
-            Some(SideEffect::InstallVdd)
         }
         BTN_SAVE => {
             st.cfg.peer_ip_override = ip_txt.to_string();
@@ -2065,14 +1998,6 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_APP_ACTION_DONE => {
             let res = ASYNC_RESULT.lock().ok().and_then(|mut g| g.take());
             let auto_now = is_autostart_enabled();
-            let pref = UI_STATE
-                .with(|cell| {
-                    cell.try_borrow()
-                        .ok()
-                        .and_then(|b| b.as_ref().map(|s| s.cfg.preferred_virtual_monitor.clone()))
-                })
-                .unwrap_or_default();
-            let new_vdd_label = detect_vdd_label(&pref);
             UI_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut()
                     && let Some(st) = b.as_mut()
@@ -2085,8 +2010,6 @@ unsafe extern "system" fn settings_wnd_proc(
                             st.autostart_on = auto_now;
                             st.cfg.auto_start = auto_now;
                             let _ = st.cfg.save_preserving_peers();
-                        } else if kind == ACTION_VDD {
-                            st.vdd_label = new_vdd_label;
                         }
                     }
                     unsafe {

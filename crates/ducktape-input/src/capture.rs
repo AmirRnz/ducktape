@@ -15,10 +15,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-    MOUSEEVENTF_LEFTUP, MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY,
-    VK_LBUTTON, VK_LWIN, VK_NUMLOCK, VK_PAUSE, VK_RWIN, VK_SNAPSHOT,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    KEYEVENTF_SCANCODE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SendInput,
+    UnregisterHotKey, VIRTUAL_KEY, VK_LBUTTON, VK_LWIN, VK_NUMLOCK, VK_PAUSE, VK_RWIN,
+    VK_SNAPSHOT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputBuffer, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
@@ -42,8 +42,7 @@ const WM_DUCK_RELEASE: u32 = WM_APP + 11;
 const WM_DUCK_SET_ACTIVE: u32 = WM_APP + 12;
 
 const HOTKEY_PANIC_RELEASE: i32 = 1;
-const HOTKEY_TELEPORT_WIN: i32 = 2;
-const HOTKEY_TOGGLE_DISPLAY: i32 = 3;
+const HOTKEY_SHARE_WIN: i32 = 2;
 
 #[derive(Clone, Debug)]
 pub struct CaptureLayout {
@@ -54,8 +53,6 @@ pub struct CaptureLayout {
     pub vertical_offset_px: i32,
     pub edge_resistance_px: i32,
     pub corner_deadzone_px: i32,
-    pub virtual_monitor_rect: Option<RECT>,
-    pub seamless_window_mode: bool,
 }
 
 impl Default for CaptureLayout {
@@ -73,17 +70,13 @@ impl Default for CaptureLayout {
             vertical_offset_px: 0,
             edge_resistance_px: 8,
             corner_deadzone_px: 48,
-            virtual_monitor_rect: None,
-            seamless_window_mode: true,
         }
     }
 }
 
 pub struct SharedCaptureState {
     pub capturing: AtomicBool,
-    pub edge_guard_empty_vdd: AtomicBool,
     pub dragging_window: AtomicBool,
-    pub seamless_window_mode: AtomicBool,
     pub remote_w: AtomicI32,
     pub remote_h: AtomicI32,
     pub remote_x: AtomicI32,
@@ -95,24 +88,13 @@ pub struct SharedCaptureState {
     pub pc_top: AtomicI32,
     pub pc_right: AtomicI32,
     pub pc_bottom: AtomicI32,
-    pub vdd_present: AtomicBool,
-    pub vdd_left: AtomicI32,
-    pub vdd_top: AtomicI32,
-    pub vdd_right: AtomicI32,
-    pub vdd_bottom: AtomicI32,
 }
 
 impl SharedCaptureState {
     pub fn from_layout(layout: &CaptureLayout) -> Self {
-        let (vdd_present, vl, vt, vr, vb) = match layout.virtual_monitor_rect {
-            Some(r) => (true, r.left, r.top, r.right, r.bottom),
-            None => (false, 0, 0, 0, 0),
-        };
         Self {
             capturing: AtomicBool::new(false),
-            edge_guard_empty_vdd: AtomicBool::new(true),
             dragging_window: AtomicBool::new(false),
-            seamless_window_mode: AtomicBool::new(layout.seamless_window_mode),
             remote_w: AtomicI32::new(layout.client_w.max(1)),
             remote_h: AtomicI32::new(layout.client_h.max(1)),
             remote_x: AtomicI32::new(layout.client_w / 2),
@@ -124,11 +106,6 @@ impl SharedCaptureState {
             pc_top: AtomicI32::new(layout.server_rect.top),
             pc_right: AtomicI32::new(layout.server_rect.right),
             pc_bottom: AtomicI32::new(layout.server_rect.bottom),
-            vdd_present: AtomicBool::new(vdd_present),
-            vdd_left: AtomicI32::new(vl),
-            vdd_top: AtomicI32::new(vt),
-            vdd_right: AtomicI32::new(vr),
-            vdd_bottom: AtomicI32::new(vb),
         }
     }
 
@@ -140,29 +117,16 @@ impl SharedCaptureState {
             .store(layout.edge_resistance_px.max(0), Ordering::Release);
         self.corner_deadzone
             .store(layout.corner_deadzone_px.max(0), Ordering::Release);
-        self.seamless_window_mode
-            .store(layout.seamless_window_mode, Ordering::Release);
         self.pc_left.store(layout.server_rect.left, Ordering::Release);
         self.pc_top.store(layout.server_rect.top, Ordering::Release);
         self.pc_right.store(layout.server_rect.right, Ordering::Release);
         self.pc_bottom.store(layout.server_rect.bottom, Ordering::Release);
-        match layout.virtual_monitor_rect {
-            Some(r) => {
-                self.vdd_left.store(r.left, Ordering::Release);
-                self.vdd_top.store(r.top, Ordering::Release);
-                self.vdd_right.store(r.right, Ordering::Release);
-                self.vdd_bottom.store(r.bottom, Ordering::Release);
-                self.vdd_present.store(true, Ordering::Release);
-            }
-            None => self.vdd_present.store(false, Ordering::Release),
-        }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum CaptureActionSignal {
-    TeleportActiveWindow,
-    ToggleNativeVsVdd,
+    ShareActiveWindow,
 }
 
 struct ThreadHookState {
@@ -175,6 +139,7 @@ struct ThreadHookState {
     last_warp_ignore_x: i32,
     last_warp_ignore_y: i32,
     ignore_next_warp: bool,
+    drag_share_fired: bool,
     held_local_keys: Vec<(u16, u8)>,
     raw_buf: Vec<u8>,
     on_signal: Option<Box<dyn FnMut(CaptureActionSignal)>>,
@@ -604,48 +569,23 @@ unsafe extern "system" fn low_level_mouse_proc(
                 }
             };
 
-            let seamless = st.shared.seamless_window_mode.load(Ordering::Relaxed);
-            if seamless {
-                // Dragging an app window against the crossing edge teleports it into a native laptop window.
-                if lbtn_down && st.shared.dragging_window.load(Ordering::Relaxed) {
-                    if at_edge {
-                        st.overshoot += 2;
-                        if st.overshoot >= resist.max(16) {
-                            st.overshoot = 0;
-                            let up = [INPUT {
-                                r#type: INPUT_MOUSE,
-                                Anonymous: INPUT_0 {
-                                    mi: MOUSEINPUT {
-                                        dx: 0,
-                                        dy: 0,
-                                        mouseData: 0,
-                                        dwFlags: MOUSEEVENTF_LEFTUP,
-                                        time: 0,
-                                        dwExtraInfo: DUCKTAPE_EXTRA_INFO,
-                                    },
-                                },
-                            }];
-                            unsafe {
-                                let _ = SendInput(&up, std::mem::size_of::<INPUT>() as i32);
-                            }
-                            if let Some(cb) = st.on_signal.as_mut() {
-                                cb(CaptureActionSignal::TeleportActiveWindow);
-                            }
-                        }
-                    } else {
+            if !lbtn_down {
+                st.drag_share_fired = false;
+            }
+            if lbtn_down && st.shared.dragging_window.load(Ordering::Relaxed) {
+                if at_edge {
+                    st.overshoot += 2;
+                    if st.overshoot >= resist.max(32) && !st.drag_share_fired {
                         st.overshoot = 0;
+                        st.drag_share_fired = true;
+                        if let Some(cb) = st.on_signal.as_mut() {
+                            cb(CaptureActionSignal::ShareActiveWindow);
+                        }
                     }
-                    return false;
-                }
-            } else {
-                // Extended Monitor mode: yield the edge to Windows when MttVDD is actively hosting.
-                let vdd_active = st.shared.vdd_present.load(Ordering::Relaxed)
-                    && (!st.shared.edge_guard_empty_vdd.load(Ordering::Relaxed)
-                        || (lbtn_down && st.shared.dragging_window.load(Ordering::Relaxed)));
-                if vdd_active {
+                } else {
                     st.overshoot = 0;
-                    return false;
                 }
+                return false;
             }
 
             if at_edge {
@@ -776,14 +716,9 @@ unsafe extern "system" fn capture_wnd_proc(
                             }
                             transition_to_local(st, pt.x, pt.y);
                         }
-                        HOTKEY_TELEPORT_WIN => {
+                        HOTKEY_SHARE_WIN => {
                             if let Some(cb) = st.on_signal.as_mut() {
-                                cb(CaptureActionSignal::TeleportActiveWindow);
-                            }
-                        }
-                        HOTKEY_TOGGLE_DISPLAY => {
-                            if let Some(cb) = st.on_signal.as_mut() {
-                                cb(CaptureActionSignal::ToggleNativeVsVdd);
+                                cb(CaptureActionSignal::ShareActiveWindow);
                             }
                         }
                         _ => {}
@@ -851,8 +786,7 @@ impl Drop for HookDropGuard {
         register_raw_mouse(self.hwnd, false);
         unsafe {
             let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_PANIC_RELEASE);
-            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TELEPORT_WIN);
-            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_TOGGLE_DISPLAY);
+            let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_SHARE_WIN);
             let _ = UnhookWindowsHookEx(self.mouse);
             let _ = UnhookWindowsHookEx(self.key);
             let _ = DestroyWindow(self.hwnd);
@@ -933,6 +867,7 @@ where
                     last_warp_ignore_x: 0,
                     last_warp_ignore_y: 0,
                     ignore_next_warp: false,
+                    drag_share_fired: false,
                     held_local_keys: Vec::with_capacity(16),
                     raw_buf: vec![0u8; 1024],
                     on_signal: Some(Box::new(on_signal)),
@@ -958,15 +893,9 @@ where
                 );
                 let _ = RegisterHotKey(
                     Some(hwnd),
-                    HOTKEY_TELEPORT_WIN,
+                    HOTKEY_SHARE_WIN,
                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
                     0x27, // Right arrow
-                );
-                let _ = RegisterHotKey(
-                    Some(hwnd),
-                    HOTKEY_TOGGLE_DISPLAY,
-                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                    0x20, // Space
                 );
             }
 

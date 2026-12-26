@@ -1,10 +1,10 @@
-use crate::config::DisplayMode;
 use crate::engine::SharedTelemetry;
 use crate::os_setup::{
-    install_autostart_easy, install_vdd_easy, is_autostart_enabled, log_event, setup_firewall_easy,
+    install_autostart_easy, is_autostart_enabled, log_event, setup_firewall_easy,
     spawn_ipc_server, uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
+use ducktape_video::watcher::list_shareable_windows;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -32,19 +32,16 @@ const TIMER_TOOLTIP: usize = 1;
 const IDM_STATUS: usize = 1001;
 const IDM_SETTINGS: usize = 1002;
 const IDM_PAIR: usize = 1003;
-const IDM_TELEPORT: usize = 1004;
-const IDM_TOGGLE_DISPLAY: usize = 1005;
+const IDM_SHARE_ACTIVE: usize = 1004;
 const IDM_GAME_MODE: usize = 1006;
-const IDM_INSTALL_VDD: usize = 1007;
 const IDM_AUTOSTART: usize = 1008;
 const IDM_FIREWALL: usize = 1009;
 const IDM_RELEASE_INPUT: usize = 1010;
 const IDM_DISCONNECT: usize = 1011;
 const IDM_AUTO_CONNECT: usize = 1012;
-const IDM_MODE_SEAMLESS: usize = 1013;
-const IDM_MODE_MONITOR: usize = 1014;
-const IDM_RETURN_WINDOW: usize = 1015;
+const IDM_STOP_SHARE: usize = 1015;
 const IDM_CONNECT_PEER_BASE: usize = 1200;
+const IDM_SHARE_WIN_BASE: usize = 1300;
 const IDM_EXIT: usize = 1099;
 
 struct TrayCtx {
@@ -53,6 +50,7 @@ struct TrayCtx {
     nid: NOTIFYICONDATAW,
     wm_taskbar_created: u32,
     menu_peer_ids: Vec<String>,
+    menu_share_hwnds: Vec<isize>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -228,33 +226,16 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
                 ipc_state.wake_discovery_flag.store(true, Ordering::Release);
                 format!("PIN:{pin}")
             }
-            "TELEPORT" => {
-                ipc_state.teleport_flag.store(true, Ordering::Release);
-                "OK".into()
-            }
-            "RETURN_WINDOW" => {
-                ipc_state.return_window_flag.store(true, Ordering::Release);
-                "OK".into()
-            }
-            "SET_DISPLAY_MODE" => {
-                let mode = if arg.eq_ignore_ascii_case("monitor")
-                    || arg.eq_ignore_ascii_case("extended")
-                {
-                    DisplayMode::ExtendedMonitor
+            "SHARE_WINDOW" | "TELEPORT" => {
+                if let Ok(hwnd) = arg.parse::<isize>() {
+                    *ipc_state.share_target_hwnd.lock().unwrap() = Some(hwnd);
                 } else {
-                    DisplayMode::SeamlessWindow
-                };
-                {
-                    let mut cfg = ipc_state.config.lock().unwrap();
-                    cfg.display_mode = mode;
-                    let _ = cfg.save();
+                    ipc_state.share_active_flag.store(true, Ordering::Release);
                 }
-                ipc_state.reload_flag.store(true, Ordering::Release);
-                log_event(&format!("Display mode set via IPC -> {mode:?}"));
                 "OK".into()
             }
-            "TOGGLE_DISPLAY" => {
-                ipc_state.toggle_display_flag.store(true, Ordering::Release);
+            "STOP_SHARE" | "RETURN_WINDOW" => {
+                ipc_state.stop_share_flag.store(true, Ordering::Release);
                 "OK".into()
             }
             "RELEASE" => {
@@ -311,6 +292,7 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
         nid,
         wm_taskbar_created,
         menu_peer_ids: Vec::new(),
+        menu_share_hwnds: Vec::new(),
     });
     let ctx_ptr = Box::into_raw(ctx);
     unsafe {
@@ -430,6 +412,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            if (IDM_SHARE_WIN_BASE..IDM_SHARE_WIN_BASE + 24).contains(&id) {
+                let idx = id - IDM_SHARE_WIN_BASE;
+                if let Some(&target_hwnd) = ctx.menu_share_hwnds.get(idx) {
+                    *ctx.state.share_target_hwnd.lock().unwrap() = Some(target_hwnd);
+                }
+                return LRESULT(0);
+            }
             match id {
                 IDM_SETTINGS => spawn_self_with_arg("--settings"),
                 IDM_DISCONNECT => {
@@ -454,22 +443,8 @@ unsafe extern "system" fn tray_wnd_proc(
                         ctx.state.wake_discovery_flag.store(true, Ordering::Release);
                     }
                 }
-                IDM_MODE_SEAMLESS | IDM_MODE_MONITOR => {
-                    let mode = if id == IDM_MODE_SEAMLESS {
-                        DisplayMode::SeamlessWindow
-                    } else {
-                        DisplayMode::ExtendedMonitor
-                    };
-                    {
-                        let mut cfg = ctx.state.config.lock().unwrap();
-                        cfg.display_mode = mode;
-                        let _ = cfg.save();
-                    }
-                    ctx.state.reload_flag.store(true, Ordering::Release);
-                    log_event(&format!("Display mode selected -> {mode:?}"));
-                }
-                IDM_RETURN_WINDOW => {
-                    ctx.state.return_window_flag.store(true, Ordering::Release);
+                IDM_STOP_SHARE => {
+                    ctx.state.stop_share_flag.store(true, Ordering::Release);
                 }
                 IDM_PAIR => {
                     let pin = generate_pairing_pin();
@@ -490,8 +465,7 @@ unsafe extern "system" fn tray_wnd_proc(
                         );
                     }
                 }
-                IDM_TELEPORT => ctx.state.teleport_flag.store(true, Ordering::Release),
-                IDM_TOGGLE_DISPLAY => ctx.state.toggle_display_flag.store(true, Ordering::Release),
+                IDM_SHARE_ACTIVE => ctx.state.share_active_flag.store(true, Ordering::Release),
                 IDM_GAME_MODE => {
                     let mut cfg = ctx.state.config.lock().unwrap();
                     cfg.game_mode_rel = !cfg.game_mode_rel;
@@ -500,12 +474,6 @@ unsafe extern "system" fn tray_wnd_proc(
                         .store(cfg.game_mode_rel, Ordering::Release);
                     let _ = cfg.save();
                     ctx.state.reload_flag.store(true, Ordering::Release);
-                }
-                IDM_INSTALL_VDD => {
-                    std::thread::spawn(|| match install_vdd_easy() {
-                        Ok(m) => show_toast_box("Virtual Display Driver", &m, false),
-                        Err(e) => show_toast_box("Virtual Display Driver", &e, true),
-                    });
                 }
                 IDM_AUTOSTART => {
                     std::thread::spawn(|| {
@@ -655,55 +623,52 @@ fn show_context_menu(ctx: &mut TrayCtx) {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
-            IDM_TELEPORT,
-            PCWSTR(wide("Send Active Window to Laptop\tCtrl+Alt+Right").as_ptr()),
+            IDM_SHARE_ACTIVE,
+            PCWSTR(wide("Share Active Window\tCtrl+Alt+Right").as_ptr()),
         );
-        let hosted_title = ctx.state.hosted_window_title.lock().unwrap().clone();
-        if !hosted_title.is_empty() {
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                IDM_RETURN_WINDOW,
-                PCWSTR(wide(&format!("Return Window ({hosted_title}) to PC")).as_ptr()),
-            );
-        }
-        if let Ok(mode_sub) = CreatePopupMenu() {
-            let cur_mode = ctx.state.config.lock().unwrap().display_mode;
-            let sw_f = if cur_mode == DisplayMode::SeamlessWindow {
-                MF_STRING | MF_CHECKED
+        ctx.menu_share_hwnds.clear();
+        let shared_title = ctx.state.shared_window_title.lock().unwrap().clone();
+        if let Ok(win_sub) = CreatePopupMenu() {
+            let wins = list_shareable_windows();
+            if wins.is_empty() {
+                let _ = AppendMenuW(
+                    win_sub,
+                    MF_STRING | MF_GRAYED,
+                    0,
+                    PCWSTR(wide("No open windows found").as_ptr()),
+                );
             } else {
-                MF_STRING
-            };
-            let ext_f = if cur_mode == DisplayMode::ExtendedMonitor {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                mode_sub,
-                sw_f,
-                IDM_MODE_SEAMLESS,
-                PCWSTR(wide("Seamless Window (Move Apps)").as_ptr()),
-            );
-            let _ = AppendMenuW(
-                mode_sub,
-                ext_f,
-                IDM_MODE_MONITOR,
-                PCWSTR(wide("Extended Second Monitor").as_ptr()),
-            );
+                for (i, (wh, title)) in wins.into_iter().take(24).enumerate() {
+                    let short: String = title.chars().take(54).collect();
+                    let flags = if !shared_title.is_empty() && shared_title == title {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    let _ = AppendMenuW(
+                        win_sub,
+                        flags,
+                        IDM_SHARE_WIN_BASE + i,
+                        PCWSTR(wide(&short).as_ptr()),
+                    );
+                    ctx.menu_share_hwnds.push(wh);
+                }
+            }
             let _ = AppendMenuW(
                 menu,
                 MF_STRING | MF_POPUP,
-                mode_sub.0 as usize,
-                PCWSTR(wide("Display Mode").as_ptr()),
+                win_sub.0 as usize,
+                PCWSTR(wide("Share Window").as_ptr()),
             );
         }
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            IDM_TOGGLE_DISPLAY,
-            PCWSTR(wide("Peek Native Display\tCtrl+Alt+Space").as_ptr()),
-        );
+        if !shared_title.is_empty() {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_STOP_SHARE,
+                PCWSTR(wide(&format!("Stop Sharing ({shared_title})")).as_ptr()),
+            );
+        }
         let gm_flags = if ctx.state.game_mode.load(Ordering::Relaxed) {
             MF_STRING | MF_CHECKED
         } else {
@@ -716,12 +681,6 @@ fn show_context_menu(ctx: &mut TrayCtx) {
             PCWSTR(wide("Relative Mouse (Games)").as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            IDM_INSTALL_VDD,
-            PCWSTR(wide("Install Virtual Display Driver...").as_ptr()),
-        );
         let as_flags = if is_autostart_enabled() {
             MF_STRING | MF_CHECKED
         } else {

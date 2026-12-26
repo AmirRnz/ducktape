@@ -8,10 +8,10 @@ use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
-    D2DERR_RECREATE_TARGET, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, D2DERR_RECREATE_TARGET, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
@@ -22,7 +22,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HALFTONE, InvalidateRect, SRCCOPY,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, CreateSolidBrush, DIB_RGB_COLORS,
+    DeleteObject, EndPaint, FillRect, HALFTONE, InvalidateRect, PAINTSTRUCT, SRCCOPY,
     ScreenToClient, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,20 +32,19 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_F4, VK_LWIN, VK_NUMLOCK, VK_PAUSE, VK_RWIN,
-    VK_SHIFT, VK_SNAPSHOT,
+    ReleaseCapture, SetActiveWindow, SetCapture, SetFocus, VK_F4, VK_LWIN, VK_NUMLOCK,
+    VK_PAUSE, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GWL_STYLE,
-    HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PeekMessageW,
-    PM_REMOVE, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetCursor,
-    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    HWND_NOTOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetCursor, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
+    WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
@@ -82,10 +82,11 @@ struct SharedCanvas {
 
 struct ViewerSharedState {
     tx: Sender<ViewerEvent>,
-    interactive: bool,
     frame_w: u16,
     frame_h: u16,
     in_sizemove: bool,
+    suppress_resize_emit: bool,
+    last_emitted_dims: (u16, u16),
     buttons_down: u8,
     last_move_sent: Instant,
     canvas: Option<SharedCanvas>,
@@ -93,6 +94,30 @@ struct ViewerSharedState {
 
 thread_local! {
     static VIEWER_STATE: RefCell<Option<ViewerSharedState>> = const { RefCell::new(None) };
+}
+
+pub fn compute_aspect_fit_rect(
+    client_w: i32,
+    client_h: i32,
+    frame_w: u16,
+    frame_h: u16,
+) -> (i32, i32, i32, i32) {
+    let cw = client_w.max(1);
+    let ch = client_h.max(1);
+    let fw = i64::from(frame_w.max(1));
+    let fh = i64::from(frame_h.max(1));
+    let (fit_w, fit_h) = if i64::from(cw) * fh <= i64::from(ch) * fw {
+        let w = cw;
+        let h = ((i64::from(cw) * fh) / fw).max(1) as i32;
+        (w, h)
+    } else {
+        let h = ch;
+        let w = ((i64::from(ch) * fw) / fh).max(1) as i32;
+        (w, h)
+    };
+    let x = (cw - fit_w) / 2;
+    let y = (ch - fit_h) / 2;
+    (x, y, fit_w, fit_h)
 }
 
 pub struct ProjectionViewer {
@@ -105,7 +130,6 @@ pub struct ProjectionViewer {
     rt_h: u32,
     bmp_w: u16,
     bmp_h: u16,
-    borderless: bool,
     target_rect: RECT,
     last_content_w: u16,
     last_content_h: u16,
@@ -122,7 +146,7 @@ impl ProjectionViewer {
         }
         let hinst = unsafe { GetModuleHandleW(None).unwrap_or_default() };
         let cls_name: Vec<u16> = "DuckTapeViewerWnd\0".encode_utf16().collect();
-        let title: Vec<u16> = "DuckTape — Second Monitor\0".encode_utf16().collect();
+        let title: Vec<u16> = "Shared Window — DuckTape\0".encode_utf16().collect();
         let wc = WNDCLASSW {
             lpfnWndProc: Some(viewer_wnd_proc),
             hInstance: hinst.into(),
@@ -134,16 +158,15 @@ impl ProjectionViewer {
             RegisterClassW(&wc);
         }
 
-        let w = (target_rect.right - target_rect.left).max(320);
-        let h = (target_rect.bottom - target_rect.top).max(240);
         let (tx, rx) = mpsc::channel();
         VIEWER_STATE.with(|cell| {
             *cell.borrow_mut() = Some(ViewerSharedState {
                 tx,
-                interactive: false,
-                frame_w: w as u16,
-                frame_h: h as u16,
+                frame_w: 800,
+                frame_h: 600,
                 in_sizemove: false,
+                suppress_resize_emit: false,
+                last_emitted_dims: (0, 0),
                 buttons_down: 0,
                 last_move_sent: Instant::now() - Duration::from_secs(1),
                 canvas: None,
@@ -155,11 +178,11 @@ impl ProjectionViewer {
                 WS_EX_APPWINDOW,
                 PCWSTR(cls_name.as_ptr()),
                 PCWSTR(title.as_ptr()),
-                WS_POPUP,
-                target_rect.left,
-                target_rect.top,
-                w,
-                h,
+                WS_OVERLAPPEDWINDOW,
+                target_rect.left + 80,
+                target_rect.top + 60,
+                800,
+                600,
                 None,
                 None,
                 Some(hinst.into()),
@@ -188,7 +211,6 @@ impl ProjectionViewer {
                 rt_h: 0,
                 bmp_w: 0,
                 bmp_h: 0,
-                borderless: true,
                 target_rect,
                 last_content_w: 0,
                 last_content_h: 0,
@@ -202,34 +224,9 @@ impl ProjectionViewer {
         self.tier
     }
 
-    pub fn configure_window(
-        &mut self,
-        borderless: bool,
-        content_w: u16,
-        content_h: u16,
-        title: &str,
-    ) {
-        let interactive = !borderless;
-        VIEWER_STATE.with(|cell| {
-            if let Ok(mut b) = cell.try_borrow_mut()
-                && let Some(st) = b.as_mut()
-            {
-                st.interactive = interactive;
-                if content_w > 0 && content_h > 0 {
-                    st.frame_w = content_w;
-                    st.frame_h = content_h;
-                }
-            }
-        });
-
-        let full_title = if borderless {
-            if title.is_empty() {
-                "DuckTape — Second Monitor".to_string()
-            } else {
-                format!("DuckTape — {title}")
-            }
-        } else if title.is_empty() {
-            "Remote Window — DuckTape".to_string()
+    pub fn configure_window(&mut self, content_w: u16, content_h: u16, title: &str) {
+        let full_title = if title.is_empty() {
+            "Shared Window — DuckTape".to_string()
         } else {
             format!("{title} — DuckTape")
         };
@@ -239,46 +236,22 @@ impl ProjectionViewer {
         }
 
         let currently_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-        let style_changed = self.borderless != borderless;
-        self.borderless = borderless;
-
-        if style_changed {
-            let style = if borderless {
-                WS_POPUP.0
-            } else {
-                WS_OVERLAPPEDWINDOW.0
-            };
-            unsafe {
-                SetWindowLongW(self.hwnd, GWL_STYLE, style as i32);
+        VIEWER_STATE.with(|cell| {
+            if let Ok(mut b) = cell.try_borrow_mut()
+                && let Some(st) = b.as_mut()
+                && content_w > 0
+                && content_h > 0
+            {
+                st.frame_w = content_w;
+                st.frame_h = content_h;
             }
-            self.d2d_rt = None;
-            self.d2d_bmp = None;
-        }
+        });
 
-        if borderless {
-            if style_changed || !currently_visible {
-                let w = (self.target_rect.right - self.target_rect.left).max(320);
-                let h = (self.target_rect.bottom - self.target_rect.top).max(240);
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(HWND_TOPMOST),
-                        self.target_rect.left,
-                        self.target_rect.top,
-                        w,
-                        h,
-                        SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                    );
-                }
-            }
-        } else if style_changed
-            || !currently_visible
-            || (self.last_content_w == 0 && content_w > 0)
-        {
-            self.last_content_w = content_w;
-            self.last_content_h = content_h;
-            let cw = i32::from(content_w.max(320));
-            let ch = i32::from(content_h.max(240));
+        // Position/size only on initial show so remote resize on PC never re-centers or fights the user.
+        if !currently_visible || self.last_content_w == 0 {
+            self.last_content_w = content_w.max(240);
+            self.last_content_h = content_h.max(180);
+
             let mut work = self.target_rect;
             unsafe {
                 let _ = SystemParametersInfoW(
@@ -290,6 +263,18 @@ impl ProjectionViewer {
             }
             let work_w = (work.right - work.left).max(400);
             let work_h = (work.bottom - work.top).max(300);
+            let max_fit_w = ((work_w * 9) / 10).max(320);
+            let max_fit_h = ((work_h * 9) / 10).max(240);
+            let mut cw = i32::from(content_w.max(240));
+            let mut ch = i32::from(content_h.max(180));
+            if cw > max_fit_w || ch > max_fit_h {
+                let sx = max_fit_w as f64 / cw as f64;
+                let sy = max_fit_h as f64 / ch as f64;
+                let s = sx.min(sy);
+                cw = ((cw as f64 * s).round() as i32).max(240);
+                ch = ((ch as f64 * s).round() as i32).max(180);
+            }
+
             let dpi = unsafe { GetDpiForWindow(self.hwnd).max(96) };
             let mut adj = RECT {
                 left: 0,
@@ -300,7 +285,7 @@ impl ProjectionViewer {
             unsafe {
                 let _ = AdjustWindowRectExForDpi(
                     &mut adj,
-                    WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0),
+                    WS_OVERLAPPEDWINDOW,
                     false,
                     WS_EX_APPWINDOW,
                     dpi,
@@ -310,6 +295,14 @@ impl ProjectionViewer {
             let wh = (adj.bottom - adj.top).clamp(240, work_h);
             let wx = work.left + (work_w - ww) / 2;
             let wy = work.top + (work_h - wh) / 2;
+
+            VIEWER_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    st.suppress_resize_emit = true;
+                }
+            });
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -318,16 +311,31 @@ impl ProjectionViewer {
                     wy,
                     ww,
                     wh,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    SWP_NOACTIVATE,
                 );
             }
+            let mut cr = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut cr);
+            }
+            VIEWER_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    st.suppress_resize_emit = false;
+                    st.last_emitted_dims = (
+                        (cr.right - cr.left).max(0) as u16,
+                        (cr.bottom - cr.top).max(0) as u16,
+                    );
+                }
+            });
         }
     }
 
     pub fn set_visible(&mut self, show: bool, title: Option<&str>) {
         if let Some(t) = title {
-            let full = if self.borderless {
-                format!("DuckTape — {t}")
+            let full = if t.is_empty() {
+                "Shared Window — DuckTape".to_string()
             } else {
                 format!("{t} — DuckTape")
             };
@@ -343,36 +351,8 @@ impl ProjectionViewer {
         }
         unsafe {
             if show {
-                let z = if self.borderless {
-                    HWND_TOPMOST
-                } else {
-                    HWND_NOTOPMOST
-                };
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(z),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-                let cmd = if self.borderless {
-                    SW_SHOWNOACTIVATE
-                } else {
-                    SW_SHOW
-                };
-                let _ = ShowWindow(self.hwnd, cmd);
+                let _ = ShowWindow(self.hwnd, SW_SHOW);
             } else {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    Some(HWND_NOTOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 self.last_content_w = 0;
                 self.last_content_h = 0;
@@ -383,23 +363,26 @@ impl ProjectionViewer {
     pub fn pump_messages(&self) {
         let mut msg = MSG::default();
         unsafe {
-            while PeekMessageW(&mut msg, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
         }
     }
 
-    /// Present the latest decoded BGRA frame onto the viewer window.
-    pub fn present_bgra(
-        &mut self,
-        w: u16,
-        h: u16,
-        bgra: &[u8],
-        cursor_x: i16,
-        cursor_y: i16,
-        draw_cursor: bool,
-    ) {
+    pub fn wait_for_event_or_input(event_handle: HANDLE, timeout_ms: u32) {
+        unsafe {
+            let _ = MsgWaitForMultipleObjectsEx(
+                Some(&[event_handle]),
+                timeout_ms,
+                QS_ALLINPUT,
+                MWMO_INPUTAVAILABLE,
+            );
+        }
+    }
+
+    /// Present the latest decoded BGRA frame onto the viewer window with aspect-fit scaling.
+    pub fn present_bgra(&mut self, w: u16, h: u16, bgra: &[u8]) {
         if w == 0 || h == 0 || !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             return;
         }
@@ -410,9 +393,6 @@ impl ProjectionViewer {
 
         self.temp_bgra.clear();
         self.temp_bgra.extend_from_slice(&bgra[..expected_len]);
-        if draw_cursor && cursor_x >= 0 && cursor_y >= 0 {
-            stamp_cursor_marker(&mut self.temp_bgra, w, h, cursor_x, cursor_y);
-        }
 
         VIEWER_STATE.with(|cell| {
             if let Ok(mut b) = cell.try_borrow_mut()
@@ -531,14 +511,22 @@ impl ProjectionViewer {
         }
 
         let bmp = self.d2d_bmp.as_ref().ok_or("missing d2d bitmap")?;
+        let (fx, fy, fit_w, fit_h) = compute_aspect_fit_rect(cw as i32, ch as i32, w, h);
         let dst = D2D_RECT_F {
-            left: 0.0,
-            top: 0.0,
-            right: cw as f32,
-            bottom: ch as f32,
+            left: fx as f32,
+            top: fy as f32,
+            right: (fx + fit_w) as f32,
+            bottom: (fy + fit_h) as f32,
+        };
+        let bg = D2D1_COLOR_F {
+            r: 18.0 / 255.0,
+            g: 20.0 / 255.0,
+            b: 26.0 / 255.0,
+            a: 1.0,
         };
         unsafe {
             rt.BeginDraw();
+            rt.Clear(Some(&bg));
             rt.DrawBitmap(
                 bmp,
                 Some(&dst),
@@ -572,34 +560,6 @@ impl Drop for ProjectionViewer {
     }
 }
 
-fn stamp_cursor_marker(buf: &mut [u8], w: u16, h: u16, cursor_x: i16, cursor_y: i16) {
-    let cx = (cursor_x as usize).min(usize::from(w).saturating_sub(1));
-    let cy = (cursor_y as usize).min(usize::from(h).saturating_sub(1));
-    let stride = usize::from(w) * 4;
-    for dy in 0..10usize {
-        if cy + dy >= usize::from(h) {
-            break;
-        }
-        for dx in 0..=dy.min(8) {
-            if cx + dx >= usize::from(w) {
-                break;
-            }
-            let off = (cy + dy) * stride + (cx + dx) * 4;
-            if dx == 0 || dx == dy || dy == 9 {
-                buf[off] = 20;
-                buf[off + 1] = 20;
-                buf[off + 2] = 20;
-                buf[off + 3] = 255;
-            } else {
-                buf[off] = 43;
-                buf[off + 1] = 210;
-                buf[off + 2] = 255;
-                buf[off + 3] = 255;
-            }
-        }
-    }
-}
-
 #[inline]
 fn map_client_to_frame(hwnd: HWND, cx: i32, cy: i32, fw: u16, fh: u16) -> (i32, i32) {
     let mut client = RECT::default();
@@ -608,17 +568,21 @@ fn map_client_to_frame(hwnd: HWND, cx: i32, cy: i32, fw: u16, fh: u16) -> (i32, 
     }
     let cw = (client.right - client.left).max(1);
     let ch = (client.bottom - client.top).max(1);
+    let (fx, fy, fit_w, fit_h) = compute_aspect_fit_rect(cw, ch, fw, fh);
     let rw = i64::from(fw.max(1));
     let rh = i64::from(fh.max(1));
-    let rx = ((i64::from(cx) * rw) / i64::from(cw)).clamp(0, rw - 1) as i32;
-    let ry = ((i64::from(cy) * rh) / i64::from(ch)).clamp(0, rh - 1) as i32;
+    let rx = ((i64::from(cx - fx) * rw) / i64::from(fit_w)).clamp(0, rw - 1) as i32;
+    let ry = ((i64::from(cy - fy) * rh) / i64::from(fit_h)).clamp(0, rh - 1) as i32;
     (rx, ry)
 }
 
 #[inline]
 fn client_xy_from_lparam(lparam: LPARAM) -> (i32, i32) {
     let raw = lparam.0 as u32;
-    (i32::from((raw & 0xFFFF) as i16), i32::from(((raw >> 16) & 0xFFFF) as i16))
+    (
+        i32::from((raw & 0xFFFF) as i16),
+        i32::from(((raw >> 16) & 0xFFFF) as i16),
+    )
 }
 
 #[inline]
@@ -628,6 +592,9 @@ fn extract_key_scan_flags(wparam: WPARAM, lparam: LPARAM) -> (u16, u8) {
         return (vk, KEY_FLAG_USE_VK);
     }
     let scan = ((lparam.0 >> 16) & 0xFF) as u16;
+    if scan == 0 && vk != 0 {
+        return (vk, KEY_FLAG_USE_VK);
+    }
     let mut ext = ((lparam.0 >> 24) & 1) != 0 && vk != VK_SHIFT.0;
     if vk == VK_LWIN.0 || vk == VK_RWIN.0 {
         ext = true;
@@ -637,13 +604,21 @@ fn extract_key_scan_flags(wparam: WPARAM, lparam: LPARAM) -> (u16, u8) {
 }
 
 fn emit_resize_if_needed(hwnd: HWND, st: &mut ViewerSharedState) {
+    if st.suppress_resize_emit {
+        return;
+    }
     let mut client = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut client);
     }
     let cw = (client.right - client.left).max(0) as u16;
     let ch = (client.bottom - client.top).max(0) as u16;
-    if cw >= 200 && ch >= 150 && (cw != st.frame_w || ch != st.frame_h) {
+    if cw >= 200
+        && ch >= 150
+        && (cw != st.frame_w || ch != st.frame_h)
+        && st.last_emitted_dims != (cw, ch)
+    {
+        st.last_emitted_dims = (cw, ch);
         let _ = st.tx.send(ViewerEvent::Resized {
             width: cw,
             height: ch,
@@ -660,10 +635,7 @@ unsafe extern "system" fn viewer_wnd_proc(
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SETCURSOR => {
-            let interactive = VIEWER_STATE
-                .with(|cell| cell.try_borrow().ok().and_then(|b| b.as_ref().map(|s| s.interactive)))
-                .unwrap_or(false);
-            if interactive && (lparam.0 & 0xFFFF) == 1 {
+            if (lparam.0 & 0xFFFF) == 1 {
                 unsafe {
                     if let Ok(cur) = LoadCursorW(None, IDC_ARROW) {
                         SetCursor(Some(cur));
@@ -703,9 +675,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                     && let Some(st) = b.as_mut()
                 {
                     st.in_sizemove = false;
-                    if st.interactive {
-                        emit_resize_if_needed(hwnd, st);
-                    }
+                    emit_resize_if_needed(hwnd, st);
                 }
             });
             unsafe {
@@ -719,8 +689,8 @@ unsafe extern "system" fn viewer_wnd_proc(
                 VIEWER_STATE.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut()
                         && let Some(st) = b.as_mut()
-                        && st.interactive
                         && !st.in_sizemove
+                        && unsafe { IsWindowVisible(hwnd).as_bool() }
                     {
                         emit_resize_if_needed(hwnd, st);
                     }
@@ -732,122 +702,108 @@ unsafe extern "system" fn viewer_wnd_proc(
             VIEWER_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut()
                     && let Some(st) = b.as_mut()
-                    && st.interactive
-                    && st.last_move_sent.elapsed() >= Duration::from_millis(8)
                 {
-                    let (cx, cy) = client_xy_from_lparam(lparam);
-                    let (rx, ry) = map_client_to_frame(hwnd, cx, cy, st.frame_w, st.frame_h);
-                    st.last_move_sent = Instant::now();
-                    let _ = st.tx.send(ViewerEvent::Input {
-                        kind: RWIN_INPUT_MOVE,
-                        x: rx,
-                        y: ry,
-                        param1: 0,
-                        param2: 0,
-                    });
+                    let min_interval = if st.buttons_down != 0 {
+                        Duration::from_millis(4)
+                    } else {
+                        Duration::from_millis(8)
+                    };
+                    if st.last_move_sent.elapsed() >= min_interval {
+                        let (cx, cy) = client_xy_from_lparam(lparam);
+                        let (rx, ry) = map_client_to_frame(hwnd, cx, cy, st.frame_w, st.frame_h);
+                        st.last_move_sent = Instant::now();
+                        let _ = st.tx.send(ViewerEvent::Input {
+                            kind: RWIN_INPUT_MOVE,
+                            x: rx,
+                            y: ry,
+                            param1: 0,
+                            param2: 0,
+                        });
+                    }
                 }
             });
             LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
-            let handled = VIEWER_STATE.with(|cell| {
-                let Ok(mut b) = cell.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(st) = b.as_mut() else {
-                    return false;
-                };
-                if !st.interactive {
-                    return false;
-                }
-                let down = matches!(
-                    msg,
-                    WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
-                );
-                let button: u8 = match msg {
-                    WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
-                    WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
-                    WM_MBUTTONDOWN | WM_MBUTTONUP => 3,
-                    _ => {
-                        let hi = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                        if hi == 2 { 5 } else { 4 }
-                    }
-                };
-                let bit = 1u8 << (button - 1);
-                if down {
-                    if st.buttons_down == 0 {
-                        unsafe {
-                            let _ = SetFocus(Some(hwnd));
-                            let _ = SetCapture(hwnd);
+            VIEWER_STATE.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && let Some(st) = b.as_mut()
+                {
+                    let down = matches!(
+                        msg,
+                        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
+                    );
+                    let button: u8 = match msg {
+                        WM_LBUTTONDOWN | WM_LBUTTONUP => 1,
+                        WM_RBUTTONDOWN | WM_RBUTTONUP => 2,
+                        WM_MBUTTONDOWN | WM_MBUTTONUP => 3,
+                        _ => {
+                            let hi = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                            if hi == 2 { 5 } else { 4 }
                         }
-                    }
-                    st.buttons_down |= bit;
-                } else {
-                    st.buttons_down &= !bit;
-                    if st.buttons_down == 0 {
-                        unsafe {
-                            let _ = ReleaseCapture();
+                    };
+                    let bit = 1u8 << (button - 1);
+                    if down {
+                        if st.buttons_down == 0 {
+                            unsafe {
+                                let _ = SetActiveWindow(hwnd);
+                                let _ = SetFocus(Some(hwnd));
+                                let _ = SetCapture(hwnd);
+                            }
                         }
-                    }
-                }
-                let (cx, cy) = client_xy_from_lparam(lparam);
-                let (rx, ry) = map_client_to_frame(hwnd, cx, cy, st.frame_w, st.frame_h);
-                let _ = st.tx.send(ViewerEvent::Input {
-                    kind: if down {
-                        RWIN_INPUT_BTN_DOWN
+                        st.buttons_down |= bit;
                     } else {
-                        RWIN_INPUT_BTN_UP
-                    },
-                    x: rx,
-                    y: ry,
-                    param1: u16::from(button),
-                    param2: 0,
-                });
-                true
+                        st.buttons_down &= !bit;
+                        if st.buttons_down == 0 {
+                            unsafe {
+                                let _ = ReleaseCapture();
+                            }
+                        }
+                    }
+                    let (cx, cy) = client_xy_from_lparam(lparam);
+                    let (rx, ry) = map_client_to_frame(hwnd, cx, cy, st.frame_w, st.frame_h);
+                    let _ = st.tx.send(ViewerEvent::Input {
+                        kind: if down {
+                            RWIN_INPUT_BTN_DOWN
+                        } else {
+                            RWIN_INPUT_BTN_UP
+                        },
+                        x: rx,
+                        y: ry,
+                        param1: u16::from(button),
+                        param2: 0,
+                    });
+                }
             });
-            if handled {
-                LRESULT(0)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+            LRESULT(0)
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            let handled = VIEWER_STATE.with(|cell| {
-                let Ok(b) = cell.try_borrow() else {
-                    return false;
-                };
-                let Some(st) = b.as_ref() else {
-                    return false;
-                };
-                if !st.interactive {
-                    return false;
+            VIEWER_STATE.with(|cell| {
+                if let Ok(b) = cell.try_borrow()
+                    && let Some(st) = b.as_ref()
+                {
+                    let (sx, sy) = client_xy_from_lparam(lparam);
+                    let mut pt = POINT { x: sx, y: sy };
+                    unsafe {
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                    }
+                    let (rx, ry) = map_client_to_frame(hwnd, pt.x, pt.y, st.frame_w, st.frame_h);
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as u16;
+                    let _ = st.tx.send(ViewerEvent::Input {
+                        kind: if msg == WM_MOUSEHWHEEL {
+                            RWIN_INPUT_HWHEEL
+                        } else {
+                            RWIN_INPUT_WHEEL
+                        },
+                        x: rx,
+                        y: ry,
+                        param1: delta,
+                        param2: 0,
+                    });
                 }
-                let (sx, sy) = client_xy_from_lparam(lparam);
-                let mut pt = POINT { x: sx, y: sy };
-                unsafe {
-                    let _ = ScreenToClient(hwnd, &mut pt);
-                }
-                let (rx, ry) = map_client_to_frame(hwnd, pt.x, pt.y, st.frame_w, st.frame_h);
-                let delta = ((wparam.0 >> 16) & 0xFFFF) as u16;
-                let _ = st.tx.send(ViewerEvent::Input {
-                    kind: if msg == WM_MOUSEHWHEEL {
-                        RWIN_INPUT_HWHEEL
-                    } else {
-                        RWIN_INPUT_WHEEL
-                    },
-                    x: rx,
-                    y: ry,
-                    param1: delta,
-                    param2: 0,
-                });
-                true
             });
-            if handled {
-                LRESULT(0)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+            LRESULT(0)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let vk = wparam.0 as u16;
@@ -855,42 +811,31 @@ unsafe extern "system" fn viewer_wnd_proc(
             if vk == VK_F4.0 && alt_down {
                 return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
-            let handled = VIEWER_STATE.with(|cell| {
-                let Ok(b) = cell.try_borrow() else {
-                    return false;
-                };
-                let Some(st) = b.as_ref() else {
-                    return false;
-                };
-                if !st.interactive {
-                    return false;
+            VIEWER_STATE.with(|cell| {
+                if let Ok(b) = cell.try_borrow()
+                    && let Some(st) = b.as_ref()
+                {
+                    let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                    let (scan, flags) = extract_key_scan_flags(wparam, lparam);
+                    let _ = st.tx.send(ViewerEvent::Input {
+                        kind: if down {
+                            RWIN_INPUT_KEY_DOWN
+                        } else {
+                            RWIN_INPUT_KEY_UP
+                        },
+                        x: 0,
+                        y: 0,
+                        param1: scan,
+                        param2: flags,
+                    });
                 }
-                let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                let (scan, flags) = extract_key_scan_flags(wparam, lparam);
-                let _ = st.tx.send(ViewerEvent::Input {
-                    kind: if down {
-                        RWIN_INPUT_KEY_DOWN
-                    } else {
-                        RWIN_INPUT_KEY_UP
-                    },
-                    x: 0,
-                    y: 0,
-                    param1: scan,
-                    param2: flags,
-                });
-                true
             });
-            if handled {
-                LRESULT(0)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-            }
+            LRESULT(0)
         }
         WM_KILLFOCUS => {
             VIEWER_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut()
                     && let Some(st) = b.as_mut()
-                    && st.interactive
                 {
                     st.buttons_down = 0;
                     unsafe {
@@ -908,11 +853,14 @@ unsafe extern "system" fn viewer_wnd_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_PAINT | WM_DUCK_PRESENT => {
-            let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
-            let hdc = unsafe { windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps) };
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
             let mut client = RECT::default();
             unsafe {
                 let _ = GetClientRect(hwnd, &mut client);
+                let bg_brush = CreateSolidBrush(COLORREF(0x001A_1412));
+                let _ = FillRect(hdc, &client, bg_brush);
+                let _ = DeleteObject(bg_brush.into());
             }
             VIEWER_STATE.with(|cell| {
                 if let Ok(b) = cell.try_borrow()
@@ -922,6 +870,12 @@ unsafe extern "system" fn viewer_wnd_proc(
                     && c.height > 0
                     && c.bgra.len() >= usize::from(c.width) * usize::from(c.height) * 4
                 {
+                    let (fx, fy, fit_w, fit_h) = compute_aspect_fit_rect(
+                        client.right - client.left,
+                        client.bottom - client.top,
+                        c.width,
+                        c.height,
+                    );
                     let bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
                             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -938,10 +892,10 @@ unsafe extern "system" fn viewer_wnd_proc(
                         let _ = SetStretchBltMode(hdc, HALFTONE);
                         let _ = StretchDIBits(
                             hdc,
-                            0,
-                            0,
-                            client.right - client.left,
-                            client.bottom - client.top,
+                            fx,
+                            fy,
+                            fit_w,
+                            fit_h,
                             0,
                             0,
                             i32::from(c.width),
@@ -955,7 +909,7 @@ unsafe extern "system" fn viewer_wnd_proc(
                 }
             });
             unsafe {
-                let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
+                let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }

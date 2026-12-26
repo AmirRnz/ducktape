@@ -5,7 +5,7 @@
 <h1 align="center">DuckTape</h1>
 
 <p align="center">
-  Fast, lightweight software KVM and on-demand virtual second display for Windows.
+  Fast, lightweight software KVM and zero-driver app window sharing over LAN.
 </p>
 
 <p align="center">
@@ -17,14 +17,15 @@
 
 ---
 
-DuckTape lets one keyboard and mouse seamlessly control two Windows machines side by side over your local network, and optionally extends your Server desktop onto the Client screen as an on-demand second display. When no windows are placed on the extended display, video capture and streaming sleep automatically so the Client uses zero decode overhead and operates normally as an independent PC.
+DuckTape lets one keyboard and mouse seamlessly control two computers side by side over your local network, and project any running application window onto the Client screen as an interactive native desktop window—without installing virtual display drivers or hiding windows on the Server.
 
 ## Features
 
 - **Low-Latency Software KVM:** Moves pointer, keyboard, scroll, and clipboard (`Ctrl+C` / `Ctrl+V` for text and images) smoothly across any configured screen edge.
-- **Resilient Over Wi-Fi:** Adaptive 250 Hz motion coalescing with immediate discrete event flushes, an unacked event tail + state bitmask recovery over UDP so keys or mouse buttons never get stuck on packet loss, and automatic suppression of periodic Windows Wi-Fi background roaming scans while connected.
-- **On-Demand Extended Display (Smart-Sleep):** Pairs with an open-source Virtual Display Driver (`MttVDD` / `ParsecVDD`) or a fallback single-window teleport shortcut (`Ctrl+Alt+Right`). Capture and encoding sleep completely whenever no Server windows occupy the virtual monitor.
-- **Hybrid `DuckTile` + Hardware H.264 Pipeline:** Streams crisp lossless 4:4:4 `MoveRect` + XOR-delta LZ4 tiles (`DuckTile`) for desktop text and code, automatically switches to low-latency hardware H.264 during sustained full-screen motion, and adapts swapchain/decoder presentation for older WDDM GPUs.
+- **Zero-Driver App Window Sharing:** Captures an individual Server window directly via Windows Graphics Capture (`WGC`) with automatic `PrintWindow` fallback—no virtual monitors, no screen mode glitches, and the app stays right where it is on the Server.
+- **Two-Way Interactive Control:** Opens a resizable native window on the Client; clicks, scroll wheel, keyboard input, and window resizes drive the live application on the Server, and closing the viewer simply stops sharing without closing the app.
+- **Resilient Over Wi-Fi:** Adaptive motion coalescing with immediate discrete event flushes, unacked event tail + state bitmask recovery over UDP so keys or mouse buttons never get stuck on packet loss, and suppression of periodic Windows Wi-Fi background roaming scans while connected.
+- **Crisp `DuckTile` Video Pipeline:** Streams lossless 4:4:4 `DuckTile` dirty-tile deltas for crisp text and code, switching automatically to adaptive `DuckTile Motion` during heavy scrolling/video followed by a lossless refinement pass.
 - **End-to-End Local Encryption:** Peer authentication via X25519 key exchange + 6-digit PIN verification, with all control, input, and video streams encrypted using `ChaCha20-Poly1305` on your LAN. Zero cloud services or accounts required.
 - **Small Native Footprint:** Pure Rust binaries compiled directly against Win32, Direct2D, Direct3D 11, and DXGI with no `.NET`, runtime redistributables, or embedded browser engines.
 
@@ -32,7 +33,7 @@ DuckTape lets one keyboard and mouse seamlessly control two Windows machines sid
 
 | Component | Supported Platforms |
 | :--- | :--- |
-| **Operating System** | Windows 10 (1809+) and Windows 11 (x64) |
+| **Operating System** | Windows 10 (1903+) and Windows 11 (x64) |
 | **Architecture** | `x86_64` |
 | **Network** | Local LAN (Ethernet and/or Wi-Fi on the same subnet) |
 | **Privileges** | Standard user for daily operation; UAC prompt once for firewall rules, sign-in auto-start, or installer |
@@ -44,8 +45,8 @@ DuckTape lets one keyboard and mouse seamlessly control two Windows machines sid
 Download the latest release from [**GitHub Releases**](https://github.com/AmirRnz/ducktape/releases):
 
 1. **Installer (Recommended):** Run `DuckTape-Setup.exe` on both machines.
-   - Choose **Server** on the PC whose mouse and keyboard you want to share.
-   - Choose **Client** on the PC whose screen sits beside it.
+   - Choose **Server** on the PC whose mouse, keyboard, or app windows you want to share.
+   - Choose **Client** on the PC sitting beside it.
    - The installer configures LocalSubnet firewall rules, optional sign-in startup, and launches DuckTape into Settings.
 2. **Portable Executable:** Download `ducktape.exe` and run it directly without installation. Firewall and startup rules can be configured with one click inside Settings or the tray menu.
 
@@ -57,31 +58,34 @@ Download the latest release from [**GitHub Releases**](https://github.com/AmirRn
 4. Type that PIN on the other machine and click **Pair**.
 5. On the **Server**, drag the **Client** monitor tile to match your physical desk layout and click **Save & Apply**.
 
-### Virtual Second Display (Optional)
+### Sharing an App Window
 
-To drag any application window smoothly across the screen edge onto the Client:
-- Tick **Install Virtual Display Driver** during Server installation, or click **Virtual Display Driver** in Settings (runs `scripts/install-vdd.ps1`).
-- Without a virtual display driver installed, you can still stream the active foreground window using `Ctrl+Alt+Right`.
+- Press `Ctrl + Alt + Right`, drag an app window against the configured screen edge, or right-click the **Tray Icon → Share Window** to pick any open Server window.
+- Interact directly inside the Client window (click, scroll, type, or resize); close the Client window or choose **Stop Sharing** in the tray when finished.
 
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + Alt + Right` | Send the active Server window to the Client display |
-| `Ctrl + Alt + Space` | Toggle between the extended display view and the Client desktop |
+| `Ctrl + Alt + Right` | Share or stop sharing the active Server window with the Client |
 | `Ctrl + Alt + Shift + R` | Release captured mouse and keyboard back to the Server |
 
 ## CLI Reference
 
 ```text
-ducktape.exe                    Start system tray daemon
-ducktape.exe --settings         Open Settings window
-ducktape.exe --server           Start in Server role
-ducktape.exe --client           Start in Client role
-ducktape.exe --pair [PIN]       Trigger PIN pairing on running daemon
-ducktape.exe --status           Query running daemon status
-ducktape.exe --quit             Shut down running daemon cleanly
-ducktape.exe --benchmark        Run local input, codec & GPU benchmarks
+ducktape.exe                        Start system tray daemon
+ducktape.exe --settings             Open Settings window
+ducktape.exe --server               Start in Server role
+ducktape.exe --client               Start in Client role
+ducktape.exe --pair [PIN]           Trigger PIN pairing on running daemon
+ducktape.exe --status               Query running daemon status
+ducktape.exe --peers                List saved and online peers
+ducktape.exe --connect <ID>         Connect to a specific paired peer
+ducktape.exe --disconnect           Disconnect current peer into standby
+ducktape.exe --share-window [HWND]  Share active or specific window to client
+ducktape.exe --stop-share           Stop sharing the current window
+ducktape.exe --quit                 Shut down running daemon cleanly
+ducktape.exe --benchmark            Run local input, codec & GPU benchmarks
 ```
 
 `DuckTape-Setup.exe` also supports silent deployment via `--silent --role server|client`, `--verify-payload`, and `--uninstall`.
@@ -90,9 +94,9 @@ ducktape.exe --benchmark        Run local input, codec & GPU benchmarks
 
 DuckTape separates control, input, and video streams to prevent head-of-line blocking:
 - **Discovery:** UDP probe beacons (`41970`) across cached peer IP, per-interface subnet broadcast, global broadcast, and multicast (`239.255.77.77`).
-- **Control & Clipboard:** `TCP_NODELAY` channel (`41971`) for key exchange, display wake/sleep signals, and clipboard transfers.
+- **Control & Clipboard:** `TCP_NODELAY` channel (`41971`) for key exchange, window wake/sleep/resize/input routing, and clipboard transfers.
 - **Input:** Raw Input + low-level hooks over a wait-free SPSC ring buffer into encrypted UDP (`41972`).
-- **Video:** Adaptive hybrid DXGI Desktop Duplication encoder (`DuckTile` 4:4:4 + hardware H.264) over paced UDP with Reed-Solomon FEC (`41973`).
+- **Window Video:** Direct3D 11 Windows Graphics Capture (`WGC`) + DWM `PrintWindow` fallback encoded with `DuckTile` 4:4:4 dirty-tile & motion frames over paced UDP with Reed-Solomon FEC (`41973`).
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed design trade-offs.
 

@@ -58,10 +58,16 @@ impl InputInjector {
             let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
             let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2);
             let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2);
-            let nx = (((x - vx) as i64 * 65535) / (vw - 1) as i64).clamp(0, 65535) as i32;
-            let ny = (((y - vy) as i64 * 65535) / (vh - 1) as i64).clamp(0, 65535) as i32;
+            let half = i64::from(vw - 1) / 2;
+            let half_y = i64::from(vh - 1) / 2;
+            let nx = ((i64::from(x - vx) * 65535 + half) / i64::from(vw - 1)).clamp(0, 65535) as i32;
+            let ny = ((i64::from(y - vy) * 65535 + half_y) / i64::from(vh - 1)).clamp(0, 65535) as i32;
             (nx, ny)
         }
+    }
+
+    pub fn has_held_buttons(&self) -> bool {
+        self.held_buttons != 0
     }
 
     fn push_mouse(&mut self, mi: MOUSEINPUT) {

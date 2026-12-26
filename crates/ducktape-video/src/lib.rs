@@ -1,10 +1,11 @@
 pub mod amf;
 pub mod capture;
+pub mod display;
 pub mod ducktile;
 pub mod mf_h264;
 pub mod renderer;
-pub mod vdd;
 pub mod watcher;
+pub mod window_capture;
 
 use amf::AmfH264Encoder;
 use ducktape_protocol::{VIDEO_FLAG_HAS_CURSOR, VIDEO_FLAG_KEYFRAME, VIDEO_FLAG_REFINEMENT, VideoCodec};

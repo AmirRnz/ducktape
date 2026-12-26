@@ -1,7 +1,5 @@
 use crate::ducktile::{MoveRectOp, TileRect};
-use crate::watcher::get_window_bounds;
-use std::ffi::c_void;
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
@@ -11,14 +9,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIFactory1,
-    IDXGIOutput1, IDXGIOutputDuplication,
+    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication,
 };
-use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, HBITMAP, HDC, SelectObject,
-};
-use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::core::Interface;
 
 #[derive(Clone, Debug)]
@@ -363,84 +356,6 @@ impl DdaCapturer {
             Some(&self.cpu_buf)
         } else {
             None
-        }
-    }
-}
-
-/// Zero-driver fallback capturer for a single HWND via PrintWindow(PW_RENDERFULLCONTENT).
-pub struct WindowFallbackCapturer {
-    hwnd: HWND,
-    mem_dc: HDC,
-    bmp: HBITMAP,
-    bits: *mut u8,
-    width: u16,
-    height: u16,
-}
-
-unsafe impl Send for WindowFallbackCapturer {}
-
-impl WindowFallbackCapturer {
-    pub fn new(hwnd_raw: isize) -> Result<Self, String> {
-        let hwnd = HWND(hwnd_raw as *mut c_void);
-        let r = get_window_bounds(hwnd).ok_or("cannot get window bounds")?;
-        let w = (r.right - r.left).clamp(64, 3840) as u16;
-        let h = (r.bottom - r.top).clamp(64, 2160) as u16;
-        unsafe {
-            let mem_dc = CreateCompatibleDC(None);
-            if mem_dc.is_invalid() {
-                return Err("CreateCompatibleDC failed".into());
-            }
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: i32::from(w),
-                    biHeight: -i32::from(h), // top-down BGRA
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bmp = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                .map_err(|e| format!("CreateDIBSection: {e}"))?;
-            SelectObject(mem_dc, bmp.into());
-            Ok(Self {
-                hwnd,
-                mem_dc,
-                bmp,
-                bits: bits.cast::<u8>(),
-                width: w,
-                height: h,
-            })
-        }
-    }
-
-    pub fn capture(&mut self) -> Result<(u16, u16, Vec<u8>), String> {
-        if let Some(r) = get_window_bounds(self.hwnd) {
-            let w = (r.right - r.left).clamp(64, 3840) as u16;
-            let h = (r.bottom - r.top).clamp(64, 2160) as u16;
-            if w != self.width || h != self.height {
-                *self = Self::new(self.hwnd.0 as isize)?;
-            }
-        }
-        unsafe {
-            if !PrintWindow(self.hwnd, self.mem_dc, PRINT_WINDOW_FLAGS(2)).as_bool() {
-                return Err("PrintWindow failed (window closed or protected)".into());
-            }
-            let len = usize::from(self.width) * usize::from(self.height) * 4;
-            let slice = std::slice::from_raw_parts(self.bits, len);
-            Ok((self.width, self.height, slice.to_vec()))
-        }
-    }
-}
-
-impl Drop for WindowFallbackCapturer {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteObject(self.bmp.into());
-            let _ = DeleteDC(self.mem_dc);
         }
     }
 }

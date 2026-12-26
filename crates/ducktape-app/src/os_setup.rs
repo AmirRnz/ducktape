@@ -48,13 +48,6 @@ fn current_exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ducktape.exe"))
 }
 
-pub fn default_vdd_dir() -> PathBuf {
-    current_exe_path()
-        .parent()
-        .map(|p| p.join("vdd"))
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\DuckTape\vdd"))
-}
-
 fn format_utc_now() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -159,7 +152,7 @@ pub fn install_autostart() -> Result<String, String> {
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>DuckTape — Software KVM and Virtual Display</Description>
+    <Description>DuckTape — Software KVM and App Window Sharing</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
@@ -461,26 +454,6 @@ pub fn setup_firewall_easy() -> Result<String, String> {
             "--setup-firewall",
             "Added LocalSubnet UDP/TCP firewall rules for Private & Public profiles.",
         )
-    }
-}
-
-pub fn install_vdd_easy() -> Result<String, String> {
-    let dir = default_vdd_dir();
-    if is_running_elevated() {
-        ducktape_video::vdd::install_mtt_vdd(&dir)
-    } else {
-        run_self_elevated(
-            "--install-vdd",
-            "Virtual Display Driver installed and active!",
-        )
-    }
-}
-
-pub fn uninstall_vdd_easy() -> Result<String, String> {
-    if is_running_elevated() {
-        ducktape_video::vdd::uninstall_mtt_vdd()
-    } else {
-        run_self_elevated("--uninstall-vdd", "Virtual Display Driver removed.")
     }
 }
 

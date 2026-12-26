@@ -128,6 +128,70 @@ impl DuckTileEncoder {
         self.has_keyframe = false;
     }
 
+    pub fn has_keyframe(&self) -> bool {
+        self.has_keyframe
+    }
+
+    /// Compare `cur_bgra` against the encoder's shadow frame in 64x64 blocks and coalesce
+    /// changed blocks for low-bandwidth incremental `DuckTile` updates.
+    pub fn compute_dirty_tiles(&self, cur_bgra: &[u8], stride: usize) -> Vec<TileRect> {
+        let w = usize::from(self.width);
+        let h = usize::from(self.height);
+        if w == 0 || h == 0 || cur_bgra.len() < h * stride {
+            return Vec::new();
+        }
+        if !self.has_keyframe || self.shadow_bgra.len() < h * w * 4 {
+            return vec![TileRect {
+                x: 0,
+                y: 0,
+                w: self.width,
+                h: self.height,
+            }];
+        }
+
+        const TILE: usize = 64;
+        let row_bytes = w * 4;
+        let mut raw = Vec::new();
+        let mut by = 0usize;
+        while by < h {
+            let bh = (h - by).min(TILE);
+            let mut bx = 0usize;
+            while bx < w {
+                let bw = (w - bx).min(TILE);
+                let byte_x = bx * 4;
+                let byte_w = bw * 4;
+                let mut diff = false;
+                'rows: for y in by..by + bh {
+                    let s_row = &cur_bgra[y * stride + byte_x..y * stride + byte_x + byte_w];
+                    let d_row =
+                        &self.shadow_bgra[y * row_bytes + byte_x..y * row_bytes + byte_x + byte_w];
+                    for (sp, dp) in s_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(d_row.as_chunks::<4>().0.iter())
+                    {
+                        if sp[0] != dp[0] || sp[1] != dp[1] || sp[2] != dp[2] {
+                            diff = true;
+                            break 'rows;
+                        }
+                    }
+                }
+                if diff {
+                    raw.push(TileRect {
+                        x: bx as u16,
+                        y: by as u16,
+                        w: bw as u16,
+                        h: bh as u16,
+                    });
+                }
+                bx += TILE;
+            }
+            by += TILE;
+        }
+        coalesce_dirty_rects(&raw, 16)
+    }
+
     /// Encode either a full keyframe or incremental MoveRect + XOR-planar-RGB-LZ4 dirty tiles.
     /// `stride` is bytes per row of `cur_bgra` (usually `width * 4`).
     pub fn encode_frame(
@@ -656,5 +720,55 @@ mod tests {
             dec.decode_into_canvas(&bytes).unwrap(),
             DuckTileMode::MotionLiteYCoCg
         );
+    }
+
+    #[test]
+    fn compute_dirty_tiles_detects_single_block_and_unchanged() {
+        let w = 160u16;
+        let h = 128u16;
+        let stride = usize::from(w) * 4;
+        let mut enc = DuckTileEncoder::new(w, h);
+        let mut dec = DuckTileDecoder::new(w, h);
+        let mut frame1 = vec![0u8; usize::from(h) * stride];
+        for px in frame1.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [42, 84, 126, 255];
+        }
+
+        // First frame before keyframe must report the full frame
+        let first_dirty = enc.compute_dirty_tiles(&frame1, stride);
+        assert_eq!(
+            first_dirty,
+            vec![TileRect {
+                x: 0,
+                y: 0,
+                w,
+                h
+            }]
+        );
+        let (_, kbytes) = enc.encode_frame(&frame1, stride, &[], &first_dirty, true, false);
+        dec.decode_into_canvas(&kbytes).unwrap();
+
+        // Identical frame (even with differing alpha byte) must report zero dirty tiles
+        assert!(enc.compute_dirty_tiles(&frame1, stride).is_empty());
+        let mut alpha_only = frame1.clone();
+        alpha_only[3] = 0;
+        assert!(enc.compute_dirty_tiles(&alpha_only, stride).is_empty());
+
+        // Single-pixel change near (100, 90) must localize to a tile containing that pixel
+        let mut frame2 = frame1.clone();
+        let off = 90 * stride + 100 * 4;
+        frame2[off] = 200;
+        frame2[off + 1] = 100;
+        frame2[off + 2] = 50;
+        let dirty = enc.compute_dirty_tiles(&frame2, stride);
+        assert_eq!(dirty.len(), 1);
+        let t = dirty[0];
+        assert!(t.x <= 100 && 100 < t.x + t.w);
+        assert!(t.y <= 90 && 90 < t.y + t.h);
+        assert!(u32::from(t.w) * u32::from(t.h) < u32::from(w) * u32::from(h));
+
+        let (_, dbytes) = enc.encode_frame(&frame2, stride, &[], &dirty, false, false);
+        dec.decode_into_canvas(&dbytes).unwrap();
+        assert_eq!(dec.canvas_bgra, frame2);
     }
 }

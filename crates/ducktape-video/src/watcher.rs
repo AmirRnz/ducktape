@@ -1,29 +1,23 @@
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
+};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-    EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
-    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GWL_EXSTYLE, GWL_STYLE,
-    IsIconic, IsWindow, IsWindowVisible, MSG, PeekMessageW, PM_REMOVE, SetForegroundWindow,
-    SetWindowPlacement, SetWindowPos, ShowWindow, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
-    WS_EX_TOOLWINDOW,
+    BringWindowToTop, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT,
+    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, PM_REMOVE,
+    PeekMessageW, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
-
-#[derive(Clone, Debug)]
-pub struct VirtualWindowPresence {
-    pub any_window_on_virtual: bool,
-    pub top_title: String,
-    pub is_dragging: bool,
-}
+use windows::core::BOOL;
 
 fn is_ignored_shell_class(cls: &str) -> bool {
     matches!(
@@ -39,6 +33,11 @@ fn is_ignored_shell_class(cls: &str) -> bool {
             | "ForegroundStaging"
             | "ApplicationFrameWindow"
     )
+}
+
+pub fn get_window_text_raw(hwnd_raw: isize) -> String {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    get_window_text(hwnd)
 }
 
 fn get_window_text(hwnd: HWND) -> String {
@@ -87,28 +86,50 @@ pub fn is_window_cloaked(hwnd: HWND) -> bool {
     hr.is_ok() && cloaked != 0
 }
 
-fn rects_intersect_significant(a: RECT, b: RECT) -> bool {
-    let ix1 = a.left.max(b.left);
-    let iy1 = a.top.max(b.top);
-    let ix2 = a.right.min(b.right);
-    let iy2 = a.bottom.min(b.bottom);
-    (ix2 - ix1) >= 24 && (iy2 - iy1) >= 24
+pub fn find_foreground_app_window() -> Option<(isize, String, RECT)> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return None;
+        }
+        let cls = get_class_name(hwnd);
+        if is_ignored_shell_class(&cls) {
+            return None;
+        }
+        let title = get_window_text(hwnd);
+        let bounds = get_window_bounds(hwnd)?;
+        Some((hwnd.0 as isize, title, bounds))
+    }
 }
 
-pub fn find_windows_in_rect(target: RECT) -> Option<String> {
-    struct SearchCtx {
-        target: RECT,
-        found: Option<String>,
+/// Enumerate top-level shareable application windows in Z-order (up to 24).
+pub fn list_shareable_windows() -> Vec<(isize, String)> {
+    struct ListCtx {
+        self_pid: u32,
+        items: Vec<(isize, String)>,
     }
-    let mut ctx = SearchCtx {
-        target,
-        found: None,
+    let mut ctx = ListCtx {
+        self_pid: unsafe { GetCurrentProcessId() },
+        items: Vec::with_capacity(24),
     };
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = unsafe { &mut *(lparam.0 as *mut SearchCtx) };
+        let ctx = unsafe { &mut *(lparam.0 as *mut ListCtx) };
+        if ctx.items.len() >= 24 {
+            return BOOL(0);
+        }
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == ctx.self_pid {
                 return BOOL(1);
             }
             let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
@@ -126,71 +147,65 @@ pub fn find_windows_in_rect(target: RECT) -> Option<String> {
             if is_ignored_shell_class(&cls) {
                 return BOOL(1);
             }
-            if let Some(bounds) = get_window_bounds(hwnd) {
-                if (bounds.right - bounds.left) < 40 || (bounds.bottom - bounds.top) < 40 {
-                    return BOOL(1);
-                }
-                if rects_intersect_significant(bounds, ctx.target) {
-                    let title = get_window_text(hwnd);
-                    if !title.is_empty() {
-                        ctx.found = Some(title);
-                        return BOOL(0);
-                    }
-                }
+            let title = get_window_text(hwnd);
+            if title.is_empty() {
+                return BOOL(1);
+            }
+            if let Some(b) = get_window_bounds(hwnd)
+                && (b.right - b.left) >= 80
+                && (b.bottom - b.top) >= 60
+            {
+                ctx.items.push((hwnd.0 as isize, title));
             }
         }
         BOOL(1)
     }
 
     unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM((&mut ctx as *mut SearchCtx) as isize));
+        let _ = EnumWindows(Some(enum_cb), LPARAM((&mut ctx as *mut ListCtx) as isize));
     }
-    ctx.found
+    ctx.items
 }
 
-pub fn find_foreground_app_window() -> Option<(isize, String, RECT)> {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == GetCurrentProcessId() {
-            return None;
-        }
-        let cls = get_class_name(hwnd);
-        if is_ignored_shell_class(&cls) {
-            return None;
-        }
-        let title = get_window_text(hwnd);
-        let mut raw_rect = RECT::default();
-        if GetWindowRect(hwnd, &mut raw_rect).is_err() {
-            raw_rect = get_window_bounds(hwnd)?;
-        }
-        Some((hwnd.0 as isize, title, raw_rect))
-    }
-}
-
-pub fn is_valid_app_window(hwnd_raw: isize) -> bool {
+pub fn is_window_alive_and_visible(hwnd_raw: isize) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
-    unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+}
+
+pub fn is_window_foreground_or_owned(hwnd_raw: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        if fg == hwnd {
+            return true;
+        }
+        let mut fg_pid = 0u32;
+        let mut tgt_pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        GetWindowThreadProcessId(hwnd, Some(&mut tgt_pid));
+        tgt_pid != 0 && fg_pid == tgt_pid
+    }
 }
 
 pub fn get_window_bounds_raw(hwnd_raw: isize) -> Option<RECT> {
-    get_window_bounds(HWND(hwnd_raw as *mut c_void))
-}
-
-pub fn bring_window_to_foreground(hwnd_raw: isize) {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
-        if IsWindow(Some(hwnd)).as_bool() && GetForegroundWindow() != hwnd {
-            let _ = SetForegroundWindow(hwnd);
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
         }
     }
+    get_window_bounds(hwnd)
 }
 
-pub fn restore_window_to_rect(hwnd_raw: isize, rect: RECT) -> bool {
+/// Bring the shared PC window to foreground/top-of-Z reliably even when another PC app is active
+/// or covering `click_pt`, using `AttachThreadInput` and an occlusion Z-bump if needed.
+pub fn activate_window_for_input(hwnd_raw: isize, click_pt: Option<(i32, i32)>) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
@@ -199,39 +214,78 @@ pub fn restore_window_to_rect(hwnd_raw: isize, rect: RECT) -> bool {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let w = (rect.right - rect.left).max(200);
-        let h = (rect.bottom - rect.top).max(150);
-        SetWindowPos(hwnd, None, rect.left, rect.top, w, h, SWP_NOZORDER).is_ok()
-    }
-}
 
-/// Update `rcNormalPosition` (and position if visible/unminimized) without un-minimizing a window.
-pub fn restore_hidden_or_minimized_placement(hwnd_raw: isize, rect: RECT) -> bool {
-    let hwnd = HWND(hwnd_raw as *mut c_void);
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return false;
-        }
-        let mut wp = WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
-            wp.rcNormalPosition = rect;
-            let _ = SetWindowPlacement(hwnd, &wp);
-        }
-        if !IsIconic(hwnd).as_bool() {
-            let w = (rect.right - rect.left).max(200);
-            let h = (rect.bottom - rect.top).max(150);
+        let mut tgt_pid = 0u32;
+        let tgt_tid = GetWindowThreadProcessId(hwnd, Some(&mut tgt_pid));
+
+        if !is_window_foreground_or_owned(hwnd_raw) {
+            let cur_tid = GetCurrentThreadId();
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let att_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let att_tgt = tgt_tid != 0
+                && tgt_tid != cur_tid
+                && tgt_tid != fg_tid
+                && AttachThreadInput(cur_tid, tgt_tid, true).as_bool();
+
+            let _ = BringWindowToTop(hwnd);
             let _ = SetWindowPos(
                 hwnd,
-                None,
-                rect.left,
-                rect.top,
-                w,
-                h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                Some(HWND_TOP),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
             );
+            let _ = SetForegroundWindow(hwnd);
+            if GetForegroundWindow() != hwnd {
+                SwitchToThisWindow(hwnd, true);
+            }
+
+            if att_tgt {
+                let _ = AttachThreadInput(cur_tid, tgt_tid, false);
+            }
+            if att_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+
+        if let Some((sx, sy)) = click_pt
+            && tgt_pid != 0
+        {
+            let hit = WindowFromPoint(POINT { x: sx, y: sy });
+            if !hit.0.is_null() {
+                let root = GetAncestor(hit, GA_ROOT);
+                let check = if root.0.is_null() { hit } else { root };
+                let mut hit_pid = 0u32;
+                GetWindowThreadProcessId(check, Some(&mut hit_pid));
+                if hit_pid != tgt_pid {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_NOTOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
         }
         true
     }
@@ -241,239 +295,107 @@ pub fn resize_window_to_size(
     hwnd_raw: isize,
     width: i32,
     height: i32,
-    clamp_rect: Option<RECT>,
+    work_area: RECT,
 ) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {
         if !IsWindow(Some(hwnd)).as_bool() {
             return false;
         }
-        let (max_w, max_h) = match clamp_rect {
-            Some(vr) => ((vr.right - vr.left).max(320), (vr.bottom - vr.top).max(240)),
-            None => (3840, 2160),
-        };
-        let w = width.clamp(240, max_w);
-        let h = height.clamp(180, max_h);
-        SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            w,
-            h,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-        .is_ok()
-    }
-}
-
-pub fn stage_window_on_virtual(hwnd_raw: isize, vdd_rect: RECT) -> Option<RECT> {
-    let hwnd = HWND(hwnd_raw as *mut c_void);
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return None;
-        }
-        if IsIconic(hwnd).as_bool() {
+        let work_w = (work_area.right - work_area.left).max(320);
+        let work_h = (work_area.bottom - work_area.top).max(240);
+        let vw = width.clamp(240, work_w);
+        let vh = height.clamp(180, work_h);
+        if IsZoomed(hwnd).as_bool() && (vw < work_w || vh < work_h) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        let mut cur = RECT::default();
-        if GetWindowRect(hwnd, &mut cur).is_err() {
-            cur = get_window_bounds(hwnd)?;
+
+        let mut raw = RECT::default();
+        if GetWindowRect(hwnd, &mut raw).is_err() {
+            return false;
         }
-        let vw = (vdd_rect.right - vdd_rect.left).max(320);
-        let vh = (vdd_rect.bottom - vdd_rect.top).max(240);
-        let w = (cur.right - cur.left).clamp(320, (vw - 24).max(320));
-        let h = (cur.bottom - cur.top).clamp(240, (vh - 24).max(240));
-        let x = vdd_rect.left + 12;
-        let y = vdd_rect.top + 12;
-        if SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
-            get_window_bounds(hwnd).or(Some(RECT {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            }))
-        } else {
-            None
-        }
+        let ext = get_window_bounds(hwnd).unwrap_or(raw);
+        let pad_w = ((raw.right - raw.left) - (ext.right - ext.left)).max(0);
+        let pad_h = ((raw.bottom - raw.top) - (ext.bottom - ext.top)).max(0);
+        let pad_l = (ext.left - raw.left).max(0);
+        let pad_t = (ext.top - raw.top).max(0);
+
+        let raw_w = vw + pad_w;
+        let raw_h = vh + pad_h;
+        let min_x = work_area.left - pad_l;
+        let max_x = (work_area.right - vw - pad_l).max(min_x);
+        let min_y = work_area.top - pad_t;
+        let max_y = (work_area.bottom - vh - pad_t).max(min_y);
+        let nx = raw.left.clamp(min_x, max_x);
+        let ny = raw.top.clamp(min_y, max_y);
+        SetWindowPos(hwnd, None, nx, ny, raw_w, raw_h, SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
     }
 }
 
-pub fn teleport_window_to_rect(hwnd_raw: isize, target: RECT) -> bool {
-    let hwnd = HWND(hwnd_raw as *mut c_void);
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        }
-        let cur = get_window_bounds(hwnd).unwrap_or(RECT {
-            left: 0,
-            top: 0,
-            right: 1000,
-            bottom: 700,
-        });
-        let tw = (target.right - target.left).max(200);
-        let th = (target.bottom - target.top).max(200);
-        let w = (cur.right - cur.left).clamp(320, tw);
-        let h = (cur.bottom - cur.top).clamp(240, th);
-        let x = target.left + (tw - w) / 2;
-        let y = target.top + (th - h) / 2;
-        SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
-    }
-}
-
-struct HookFlags {
-    dirty: AtomicBool,
-    dragging: AtomicBool,
-}
-
-pub struct SmartSleepWatcher {
-    virtual_rect: Option<RECT>,
-    last_awake: bool,
-    last_title: String,
-    empty_since: Option<Instant>,
+pub struct WindowDragWatcher {
     hooks: Vec<HWINEVENTHOOK>,
-    flags: Arc<HookFlags>,
+    dragging: Arc<AtomicBool>,
 }
 
-unsafe impl Send for SmartSleepWatcher {}
+unsafe impl Send for WindowDragWatcher {}
 
-impl SmartSleepWatcher {
-    pub fn new(virtual_rect: Option<RECT>) -> Self {
-        let flags = Arc::new(HookFlags {
-            dirty: AtomicBool::new(true),
-            dragging: AtomicBool::new(false),
+impl WindowDragWatcher {
+    pub fn new() -> Self {
+        let dragging = Arc::new(AtomicBool::new(false));
+        DRAG_FLAG.with(|cell| {
+            *cell.borrow_mut() = Some(Arc::clone(&dragging));
         });
-        // SetWinEventHook must run on a thread pumping messages; caller polls pump_and_check().
         let mut hooks = Vec::new();
-        let flag_ptr = Arc::as_ptr(&flags) as usize;
-        let _ = flag_ptr;
-        // Register lightweight out-of-context hooks stored in TLS
-        HOOK_FLAGS.with(|cell| {
-            *cell.borrow_mut() = Some(Arc::clone(&flags));
-        });
         unsafe {
-            if let h = SetWinEventHook(
+            let h = SetWinEventHook(
                 EVENT_SYSTEM_MOVESIZESTART,
                 EVENT_SYSTEM_MOVESIZEEND,
                 None,
-                Some(win_event_proc),
+                Some(drag_event_proc),
                 0,
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            ) && !h.is_invalid()
-            {
-                hooks.push(h);
-            }
-            if let h = SetWinEventHook(
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_HIDE,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            ) && !h.is_invalid()
-            {
-                hooks.push(h);
-            }
-            if let h = SetWinEventHook(
-                EVENT_OBJECT_LOCATIONCHANGE,
-                EVENT_OBJECT_UNCLOAKED,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            ) && !h.is_invalid()
-            {
-                hooks.push(h);
-            }
-            if let h = SetWinEventHook(
-                EVENT_OBJECT_CLOAKED,
-                EVENT_OBJECT_UNCLOAKED,
-                None,
-                Some(win_event_proc),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            ) && !h.is_invalid()
-            {
+            );
+            if !h.is_invalid() {
                 hooks.push(h);
             }
         }
-
-        Self {
-            virtual_rect,
-            last_awake: false,
-            last_title: String::new(),
-            empty_since: None,
-            hooks,
-            flags,
-        }
+        Self { hooks, dragging }
     }
 
-    pub fn set_virtual_rect(&mut self, rect: RECT) {
-        self.virtual_rect = Some(rect);
-        self.flags.dirty.store(true, Ordering::Release);
-    }
-
-    /// Pump any queued WinEventHook messages and evaluate current sleep/wake state
-    /// with a 400ms empty debounce so quick window transitions don't flicker.
-    pub fn poll(&mut self) -> VirtualWindowPresence {
+    pub fn poll_is_dragging(&mut self) -> bool {
         let mut msg = MSG::default();
         unsafe {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {}
         }
-
-        if let Some(vr) = self.virtual_rect {
-            if self.flags.dirty.swap(false, Ordering::AcqRel) {
-                if let Some(title) = find_windows_in_rect(vr) {
-                    self.last_awake = true;
-                    self.last_title = title;
-                    self.empty_since = None;
-                } else if self.last_awake {
-                    let since = self.empty_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_millis(400) {
-                        self.last_awake = false;
-                        self.last_title.clear();
-                        self.empty_since = None;
-                    } else {
-                        // Re-check after debounce expires
-                        self.flags.dirty.store(true, Ordering::Release);
-                    }
-                }
-            }
-        } else {
-            self.last_awake = false;
-            self.last_title.clear();
-        }
-
-        VirtualWindowPresence {
-            any_window_on_virtual: self.last_awake,
-            top_title: self.last_title.clone(),
-            is_dragging: self.flags.dragging.load(Ordering::Acquire),
-        }
+        self.dragging.load(Ordering::Acquire)
     }
 }
 
-impl Drop for SmartSleepWatcher {
+impl Default for WindowDragWatcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for WindowDragWatcher {
     fn drop(&mut self) {
         for h in self.hooks.drain(..) {
             unsafe {
                 let _ = UnhookWinEvent(h);
             }
         }
-        HOOK_FLAGS.with(|cell| {
+        DRAG_FLAG.with(|cell| {
             *cell.borrow_mut() = None;
         });
     }
 }
 
 thread_local! {
-    static HOOK_FLAGS: std::cell::RefCell<Option<Arc<HookFlags>>> = const { std::cell::RefCell::new(None) };
+    static DRAG_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
-unsafe extern "system" fn win_event_proc(
+unsafe extern "system" fn drag_event_proc(
     _hook: HWINEVENTHOOK,
     event: u32,
     _hwnd: HWND,
@@ -483,18 +405,17 @@ unsafe extern "system" fn win_event_proc(
     _event_time: u32,
 ) {
     if id_object != 0 {
-        return; // Only top-level window objects (OBJID_WINDOW == 0)
+        return;
     }
-    HOOK_FLAGS.with(|cell| {
+    DRAG_FLAG.with(|cell| {
         if let Ok(b) = cell.try_borrow()
-            && let Some(flags) = b.as_ref()
+            && let Some(flag) = b.as_ref()
         {
             if event == EVENT_SYSTEM_MOVESIZESTART {
-                flags.dragging.store(true, Ordering::Release);
+                flag.store(true, Ordering::Release);
             } else if event == EVENT_SYSTEM_MOVESIZEEND {
-                flags.dragging.store(false, Ordering::Release);
+                flag.store(false, Ordering::Release);
             }
-            flags.dirty.store(true, Ordering::Release);
         }
     });
 }

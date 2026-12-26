@@ -11,7 +11,9 @@ ducktape-protocol.workspace = true
 lz4_flex.workspace = true
 serde.workspace = true
 windows = { workspace = true, features = [
-    "Win32_Devices_DeviceAndDriverInstallation",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -27,8 +29,10 @@ windows = { workspace = true, features = [
     "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
-    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

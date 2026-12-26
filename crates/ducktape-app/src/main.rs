@@ -10,8 +10,8 @@ mod tray;
 use config::AppConfig;
 use engine::SharedTelemetry;
 use os_setup::{
-    acquire_single_instance, install_autostart, install_vdd_easy, log_event, send_ipc_command,
-    setup_firewall_rules, uninstall_autostart, uninstall_vdd_easy,
+    acquire_single_instance, install_autostart, send_ipc_command, setup_firewall_rules,
+    uninstall_autostart,
 };
 use std::env;
 use std::process::{Command, Stdio};
@@ -114,89 +114,26 @@ fn main() {
                 }
                 return;
             }
-            "--install-vdd" => {
+            "--share-window" | "--send-window" => {
                 attach_cli_console();
-                match install_vdd_easy() {
-                    Ok(m) => {
-                        log_event(&format!("install-vdd OK: {m}"));
-                        println!("OK: {m}");
-                    }
-                    Err(e) => {
-                        log_event(&format!("install-vdd ERR: {e}"));
-                        eprintln!("ERR: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            "--uninstall-vdd" => {
-                attach_cli_console();
-                match uninstall_vdd_easy() {
-                    Ok(m) => {
-                        log_event(&format!("uninstall-vdd OK: {m}"));
-                        println!("OK: {m}");
-                    }
-                    Err(e) => {
-                        log_event(&format!("uninstall-vdd ERR: {e}"));
-                        eprintln!("ERR: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            "--pair" => {
-                attach_cli_console();
-                let pin = args.get(1).map(String::as_str).unwrap_or("");
-                match send_ipc_command(&format!("START_PAIR {pin}")) {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("ERR: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            "--quit" => {
-                attach_cli_console();
-                match send_ipc_command("QUIT") {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => eprintln!("ERR: {e}"),
-                }
-                return;
-            }
-            "--send-window" => {
-                attach_cli_console();
-                match send_ipc_command("TELEPORT") {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("ERR: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            "--return-window" => {
-                attach_cli_console();
-                match send_ipc_command("RETURN_WINDOW") {
-                    Ok(s) => println!("{s}"),
-                    Err(e) => {
-                        eprintln!("ERR: {e}");
-                        std::process::exit(1);
-                    }
-                }
-                return;
-            }
-            "--mode" => {
-                attach_cli_console();
-                let m = args.get(1).map(String::as_str).unwrap_or("seamless");
-                let cmd_arg = if m.eq_ignore_ascii_case("monitor")
-                    || m.eq_ignore_ascii_case("extended")
-                {
-                    "monitor"
+                let arg = args.get(1).map(String::as_str).unwrap_or("");
+                let cmd = if arg.is_empty() {
+                    "SHARE_WINDOW".to_string()
                 } else {
-                    "seamless"
+                    format!("SHARE_WINDOW {arg}")
                 };
-                match send_ipc_command(&format!("SET_DISPLAY_MODE {cmd_arg}")) {
+                match send_ipc_command(&cmd) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--stop-share" | "--return-window" => {
+                attach_cli_console();
+                match send_ipc_command("STOP_SHARE") {
                     Ok(s) => println!("{s}"),
                     Err(e) => {
                         eprintln!("ERR: {e}");
@@ -233,10 +170,30 @@ fn main() {
                 tray::run_tray_daemon(state);
                 return;
             }
+            "--pair" => {
+                attach_cli_console();
+                let pin = args.get(1).map(String::as_str).unwrap_or("");
+                match send_ipc_command(&format!("START_PAIR {pin}")) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--quit" => {
+                attach_cli_console();
+                match send_ipc_command("QUIT") {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => eprintln!("ERR: {e}"),
+                }
+                return;
+            }
             "--help" | "-h" => {
                 attach_cli_console();
                 println!(
-                    "DuckTape 0.3.0 — Software KVM & App Window Projection for Windows\n\
+                    "DuckTape 0.4.0 — Software KVM & App Window Sharing for Windows\n\
                      Usage:\n\
                        ducktape.exe                    Start system tray daemon\n\
                        ducktape.exe --settings         Open Settings window\n\
@@ -247,13 +204,10 @@ fn main() {
                        ducktape.exe --peers            List saved and online peers\n\
                        ducktape.exe --connect <ID>     Connect to a specific paired peer\n\
                        ducktape.exe --disconnect       Disconnect current peer into standby\n\
-                       ducktape.exe --send-window      Send/return foreground window to client\n\
-                       ducktape.exe --return-window    Return hosted window back to PC\n\
-                       ducktape.exe --mode <window|monitor>  Set display projection mode\n\
+                       ducktape.exe --share-window [HWND]  Share active or specific window to client\n\
+                       ducktape.exe --stop-share       Stop sharing the current window\n\
                        ducktape.exe --quit             Shut down running daemon cleanly\n\
                        ducktape.exe --benchmark        Run local input, codec & GPU benchmarks\n\
-                       ducktape.exe --install-vdd      Install Virtual Display Driver (Admin)\n\
-                       ducktape.exe --uninstall-vdd    Remove Virtual Display Driver (Admin)\n\
                        ducktape.exe --install-autostart\n\
                        ducktape.exe --uninstall-autostart\n\
                        ducktape.exe --setup-firewall"

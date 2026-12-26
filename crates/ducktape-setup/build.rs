@@ -32,10 +32,6 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.join("LICENSE").display());
     println!(
         "cargo:rerun-if-changed={}",
-        root.join("scripts").join("install-vdd.ps1").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
         root.join("scripts").join("optimize-wifi.ps1").display()
     );
 

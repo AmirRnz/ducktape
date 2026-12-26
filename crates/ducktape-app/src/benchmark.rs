@@ -6,9 +6,9 @@ use ducktape_net::socket_opts::tune_udp_socket;
 use ducktape_protocol::VideoCodec;
 use ducktape_video::amf::AmfH264Encoder;
 use ducktape_video::capture::{CapturedOutput, DdaCapturer};
+use ducktape_video::display::primary_monitor;
 use ducktape_video::ducktile::{DuckTileDecoder, DuckTileEncoder, TileRect};
 use ducktape_video::mf_h264::probe_gpu_capabilities;
-use ducktape_video::vdd::pick_primary_and_virtual;
 use std::net::UdpSocket;
 use std::time::Instant;
 
@@ -91,21 +91,13 @@ pub fn run_benchmarks() {
     );
 
     // 3. Live DXGI DDA + DuckTile + AMF H.264 Probe
-    let (primary, virtual_mon) = pick_primary_and_virtual(None);
+    let primary = primary_monitor();
     println!("\n[3] Displays Detected:");
     if let Some(p) = &primary {
         println!(
-            "    Primary: {} ({}) {}x{} @ {}Hz",
-            p.device_name, p.device_string, p.width, p.height, p.refresh_hz
+            "    Primary: {} ({}x{} @ {}Hz)",
+            p.device_name, p.width, p.height, p.refresh_hz
         );
-    }
-    if let Some(v) = &virtual_mon {
-        println!(
-            "    Virtual Candidate: {} ({}) {}x{} @ {}Hz",
-            v.device_name, v.device_string, v.width, v.height, v.refresh_hz
-        );
-    } else {
-        println!("    Virtual Candidate: None (run scripts\\install-vdd.ps1 to add one)");
     }
 
     if let Some(mon) = primary {

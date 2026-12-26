@@ -69,7 +69,6 @@ fn pt2(x: f32, y: f32) -> Vector2 {
 
 static PAYLOAD_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ducktape.exe.lz4"));
 static LICENSE_TXT: &[u8] = include_bytes!("../../../LICENSE");
-static INSTALL_VDD_PS1: &[u8] = include_bytes!("../../../scripts/install-vdd.ps1");
 static OPTIMIZE_WIFI_PS1: &[u8] = include_bytes!("../../../scripts/optimize-wifi.ps1");
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -85,7 +84,6 @@ const HIT_ROLE_CLIENT: u32 = 2;
 const HIT_CHK_FIREWALL: u32 = 3;
 const HIT_CHK_AUTOSTART: u32 = 4;
 const HIT_CHK_SHORTCUTS: u32 = 5;
-const HIT_CHK_VDD: u32 = 6;
 const HIT_CHK_WIFI: u32 = 7;
 const HIT_BTN_UNINSTALL: u32 = 8;
 const HIT_BTN_CANCEL: u32 = 9;
@@ -104,7 +102,6 @@ struct InstallConfig {
     firewall: bool,
     autostart: bool,
     shortcuts: bool,
-    install_vdd: bool,
     optimize_wifi: bool,
     write_registry: bool,
     copy_uninstaller: bool,
@@ -121,7 +118,6 @@ impl InstallConfig {
             firewall: true,
             autostart: true,
             shortcuts: true,
-            install_vdd: false,
             optimize_wifi: false,
             write_registry: true,
             copy_uninstaller: true,
@@ -153,7 +149,6 @@ struct SetupUiState {
     opt_firewall: bool,
     opt_autostart: bool,
     opt_shortcuts: bool,
-    opt_vdd: bool,
     opt_wifi: bool,
     installing: bool,
     progress_pct: u8,
@@ -323,8 +318,8 @@ fn write_uninstall_registry(
             let _ = RegSetValueExW(hk, PCWSTR(wn.as_ptr()), Some(0), REG_DWORD, Some(&bytes));
         };
 
-        set_sz("DisplayName", "DuckTape (Software KVM & Virtual Display)");
-        set_sz("DisplayVersion", "0.3.0");
+        set_sz("DisplayName", "DuckTape (Software KVM & App Window Sharing)");
+        set_sz("DisplayVersion", "0.4.0");
         set_sz("Publisher", "AmirRnz");
         set_sz("URLInfoAbout", "https://github.com/AmirRnz/ducktape");
         set_sz("DisplayIcon", &exe.to_string_lossy());
@@ -368,8 +363,7 @@ fn install_with_payload(
     fs::create_dir_all(&scripts_dir).map_err(|e| format!("Create install directory: {e}"))?;
     write_with_retry(&exe, raw_exe)?;
     fs::write(dir.join("LICENSE"), LICENSE_TXT).map_err(|e| format!("Write LICENSE: {e}"))?;
-    fs::write(scripts_dir.join("install-vdd.ps1"), INSTALL_VDD_PS1)
-        .map_err(|e| format!("Write install-vdd.ps1: {e}"))?;
+    let _ = fs::remove_file(scripts_dir.join("install-vdd.ps1"));
     fs::write(scripts_dir.join("optimize-wifi.ps1"), OPTIMIZE_WIFI_PS1)
         .map_err(|e| format!("Write optimize-wifi.ps1: {e}"))?;
     let _ = fs::remove_file(scripts_dir.join("optimize-wifi-laptop.ps1"));
@@ -400,7 +394,7 @@ fn install_with_payload(
         if let Err(e) = create_shortcut(
             &start_lnk,
             &exe,
-            "DuckTape — Software KVM & Virtual Display",
+            "DuckTape — Software KVM & App Window Sharing",
         ) {
             warnings.push(format!("Start Menu shortcut failed: {e}"));
         }
@@ -412,7 +406,7 @@ fn install_with_payload(
         if let Err(e) = create_shortcut(
             &desk_lnk,
             &exe,
-            "DuckTape — Software KVM & Virtual Display",
+            "DuckTape — Software KVM & App Window Sharing",
         ) {
             warnings.push(format!("Desktop shortcut failed: {e}"));
         }
@@ -465,26 +459,6 @@ fn install_with_payload(
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(scripts_dir.join("optimize-wifi.ps1"))
             .output();
-    }
-
-    if cfg.is_server && cfg.install_vdd {
-        on_progress(94, "Installing Virtual Display Driver...");
-        match Command::new(&exe)
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("--install-vdd")
-            .output()
-        {
-            Ok(out) if out.status.success() => {}
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                warnings.push(if err.is_empty() {
-                    "Virtual Display Driver setup returned non-zero status.".into()
-                } else {
-                    format!("Virtual Display Driver warning: {err}")
-                });
-            }
-            Err(e) => warnings.push(format!("Could not install Virtual Display Driver: {e}")),
-        }
     }
 
     if cfg.launch_after {
@@ -843,7 +817,7 @@ fn render_setup_ui(st: &mut SetupUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            "v0.3.0  ·  MIT Open Source  ·  Windows x64",
+            "v0.4.0  ·  MIT Open Source  ·  Windows x64",
             D2D_RECT_F {
                 left: 90.0,
                 top: 46.0,
@@ -1008,12 +982,6 @@ fn render_setup_ui(st: &mut SetupUiState) {
                 "Create Start Menu & Desktop shortcuts",
             ),
             (
-                HIT_CHK_VDD,
-                st.opt_vdd && st.is_server,
-                st.is_server,
-                "Install Virtual Display Driver (Server only, optional)",
-            ),
-            (
                 HIT_CHK_WIFI,
                 st.opt_wifi,
                 true,
@@ -1022,7 +990,7 @@ fn render_setup_ui(st: &mut SetupUiState) {
         ];
 
         for (idx, (oid, checked, enabled, label)) in options.iter().enumerate() {
-            let y0 = 246.0 + (idx as f32) * 28.0;
+            let y0 = 254.0 + (idx as f32) * 32.0;
             let row = D2D_RECT_F {
                 left: 32.0,
                 top: y0,
@@ -1393,7 +1361,6 @@ fn run_gui_installer(smoke_mode: bool) -> Result<(), String> {
             opt_firewall: true,
             opt_autostart: true,
             opt_shortcuts: true,
-            opt_vdd: true,
             opt_wifi: false,
             installing: false,
             progress_pct: 0,
@@ -1603,7 +1570,6 @@ unsafe extern "system" fn setup_wnd_proc(
                     }
                     HIT_ROLE_CLIENT => {
                         st.is_server = false;
-                        st.opt_vdd = false;
                         repaint = true;
                         None
                     }
@@ -1620,13 +1586,6 @@ unsafe extern "system" fn setup_wnd_proc(
                     HIT_CHK_SHORTCUTS => {
                         st.opt_shortcuts = !st.opt_shortcuts;
                         repaint = true;
-                        None
-                    }
-                    HIT_CHK_VDD => {
-                        if st.is_server {
-                            st.opt_vdd = !st.opt_vdd;
-                            repaint = true;
-                        }
                         None
                     }
                     HIT_CHK_WIFI => {
@@ -1646,7 +1605,6 @@ unsafe extern "system" fn setup_wnd_proc(
                         cfg.firewall = st.opt_firewall;
                         cfg.autostart = st.opt_autostart;
                         cfg.shortcuts = st.opt_shortcuts;
-                        cfg.install_vdd = st.opt_vdd && st.is_server;
                         cfg.optimize_wifi = st.opt_wifi;
                         Some(SetupAction::StartInstall(cfg))
                     }
@@ -1682,7 +1640,6 @@ unsafe extern "system" fn setup_wnd_proc(
                     cfg.firewall = st.opt_firewall;
                     cfg.autostart = st.opt_autostart;
                     cfg.shortcuts = st.opt_shortcuts;
-                    cfg.install_vdd = st.opt_vdd && st.is_server;
                     cfg.optimize_wifi = st.opt_wifi;
                     Some(SetupAction::StartInstall(cfg))
                 } else if vk == VK_ESCAPE.0 {
@@ -1914,9 +1871,6 @@ fn main() {
         if has_flag(&args, "--no-registry") {
             cfg.write_registry = false;
         }
-        if has_flag(&args, "--install-vdd") {
-            cfg.install_vdd = true;
-        }
         let mut prog = |pct: u8, msg: &str| {
             println!("[{pct:3}%] {msg}");
         };
@@ -1982,7 +1936,6 @@ mod tests {
             firewall: false,
             autostart: false,
             shortcuts: false,
-            install_vdd: false,
             optimize_wifi: false,
             write_registry: false,
             copy_uninstaller: false,
@@ -2004,7 +1957,6 @@ mod tests {
         assert_eq!(rep.install_dir, temp_dir);
         assert!(temp_dir.join("ducktape.exe").exists());
         assert!(temp_dir.join("LICENSE").exists());
-        assert!(temp_dir.join("scripts").join("install-vdd.ps1").exists());
         assert!(temp_dir.join("scripts").join("optimize-wifi.ps1").exists());
         assert_eq!(fs::read(temp_dir.join("ducktape.exe")).unwrap(), synthetic_pe);
         assert!(steps.iter().any(|(p, _)| *p == 100));

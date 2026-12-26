@@ -14,16 +14,6 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DisplayMode {
-    SeamlessWindow,
-    ExtendedMonitor,
-}
-
-fn default_display_mode() -> DisplayMode {
-    DisplayMode::SeamlessWindow
-}
-
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -77,17 +67,13 @@ pub struct AppConfig {
     pub game_mode_rel: bool,
     pub wifi_shield: bool,
     pub clipboard_sync: bool,
-    pub smart_sleep_vdd: bool,
     pub codec_mode: CodecPreference,
     pub fec_percent: u8,
     pub target_bitrate_mbps: u32,
-    pub preferred_virtual_monitor: String,
     pub peer_ip_override: String,
     pub auto_start: bool,
     #[serde(default = "default_true")]
     pub auto_connect: bool,
-    #[serde(default = "default_display_mode")]
-    pub display_mode: DisplayMode,
     pub paired_peers: Vec<PairedPeer>,
 }
 
@@ -131,15 +117,12 @@ impl AppConfig {
             game_mode_rel: false,
             wifi_shield: true,
             clipboard_sync: true,
-            smart_sleep_vdd: true,
             codec_mode: CodecPreference::AutoHybrid,
             fec_percent: 15,
             target_bitrate_mbps: 10,
-            preferred_virtual_monitor: String::new(),
             peer_ip_override: String::new(),
             auto_start: false,
             auto_connect: true,
-            display_mode: DisplayMode::SeamlessWindow,
             paired_peers: Vec::new(),
         };
         let _ = cfg.save();
