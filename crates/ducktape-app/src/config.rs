@@ -14,6 +14,16 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayMode {
+    SeamlessWindow,
+    ExtendedMonitor,
+}
+
+fn default_display_mode() -> DisplayMode {
+    DisplayMode::SeamlessWindow
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -76,6 +86,8 @@ pub struct AppConfig {
     pub auto_start: bool,
     #[serde(default = "default_true")]
     pub auto_connect: bool,
+    #[serde(default = "default_display_mode")]
+    pub display_mode: DisplayMode,
     pub paired_peers: Vec<PairedPeer>,
 }
 
@@ -127,6 +139,7 @@ impl AppConfig {
             peer_ip_override: String::new(),
             auto_start: false,
             auto_connect: true,
+            display_mode: DisplayMode::SeamlessWindow,
             paired_peers: Vec::new(),
         };
         let _ = cfg.save();

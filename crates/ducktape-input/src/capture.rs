@@ -15,9 +15,10 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-    KEYEVENTF_SCANCODE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, SendInput,
-    UnregisterHotKey, VIRTUAL_KEY, VK_LBUTTON, VK_LWIN, VK_NUMLOCK, VK_PAUSE, VK_RWIN, VK_SNAPSHOT,
+    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    MOUSEEVENTF_LEFTUP, MOUSEINPUT, RegisterHotKey, SendInput, UnregisterHotKey, VIRTUAL_KEY,
+    VK_LBUTTON, VK_LWIN, VK_NUMLOCK, VK_PAUSE, VK_RWIN, VK_SNAPSHOT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputBuffer, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK,
@@ -54,6 +55,7 @@ pub struct CaptureLayout {
     pub edge_resistance_px: i32,
     pub corner_deadzone_px: i32,
     pub virtual_monitor_rect: Option<RECT>,
+    pub seamless_window_mode: bool,
 }
 
 impl Default for CaptureLayout {
@@ -72,6 +74,7 @@ impl Default for CaptureLayout {
             edge_resistance_px: 8,
             corner_deadzone_px: 48,
             virtual_monitor_rect: None,
+            seamless_window_mode: true,
         }
     }
 }
@@ -80,6 +83,7 @@ pub struct SharedCaptureState {
     pub capturing: AtomicBool,
     pub edge_guard_empty_vdd: AtomicBool,
     pub dragging_window: AtomicBool,
+    pub seamless_window_mode: AtomicBool,
     pub remote_w: AtomicI32,
     pub remote_h: AtomicI32,
     pub remote_x: AtomicI32,
@@ -108,6 +112,7 @@ impl SharedCaptureState {
             capturing: AtomicBool::new(false),
             edge_guard_empty_vdd: AtomicBool::new(true),
             dragging_window: AtomicBool::new(false),
+            seamless_window_mode: AtomicBool::new(layout.seamless_window_mode),
             remote_w: AtomicI32::new(layout.client_w.max(1)),
             remote_h: AtomicI32::new(layout.client_h.max(1)),
             remote_x: AtomicI32::new(layout.client_w / 2),
@@ -135,6 +140,8 @@ impl SharedCaptureState {
             .store(layout.edge_resistance_px.max(0), Ordering::Release);
         self.corner_deadzone
             .store(layout.corner_deadzone_px.max(0), Ordering::Release);
+        self.seamless_window_mode
+            .store(layout.seamless_window_mode, Ordering::Release);
         self.pc_left.store(layout.server_rect.left, Ordering::Release);
         self.pc_top.store(layout.server_rect.top, Ordering::Release);
         self.pc_right.store(layout.server_rect.right, Ordering::Release);
@@ -411,7 +418,7 @@ fn drain_raw_input(st: &mut ThreadHookState, lparam: LPARAM) {
             return;
         }
         let raw = &*(st.raw_buf.as_ptr().cast::<RAWINPUT>());
-        if raw.header.dwType == RIM_TYPEMOUSE.0 {
+        if raw.header.dwType == RIM_TYPEMOUSE.0 && !raw.header.hDevice.0.is_null() {
             let m = raw.data.mouse;
             if (m.usFlags.0 & 1) == 0 && (m.lLastX != 0 || m.lLastY != 0) {
                 handle_raw_motion(st, m.lLastX, m.lLastY);
@@ -446,7 +453,7 @@ fn drain_raw_input(st: &mut ThreadHookState, lparam: LPARAM) {
         for _ in 0..count {
             unsafe {
                 let raw = &*(ptr.cast::<RAWINPUT>());
-                if raw.header.dwType == RIM_TYPEMOUSE.0 {
+                if raw.header.dwType == RIM_TYPEMOUSE.0 && !raw.header.hDevice.0.is_null() {
                     let m = raw.data.mouse;
                     if (m.usFlags.0 & 1) == 0 && (m.lLastX != 0 || m.lLastY != 0) {
                         handle_raw_motion(st, m.lLastX, m.lLastY);
@@ -566,11 +573,6 @@ unsafe extern "system" fn low_level_mouse_proc(
                 }
             }
 
-            // If user is holding Left mouse button while dragging a window onto an active virtual display,
-            // do NOT hijack to KVM so Windows moves the window naturally onto the virtual monitor.
-            let dragging_vdd = st.shared.vdd_present.load(Ordering::Relaxed)
-                && !st.shared.edge_guard_empty_vdd.load(Ordering::Relaxed)
-                || st.shared.dragging_window.load(Ordering::Relaxed);
             let lbtn_down = unsafe {
                 (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
                     i32::from(VK_LBUTTON.0),
@@ -578,12 +580,6 @@ unsafe extern "system" fn low_level_mouse_proc(
                     & 0x8000)
                     != 0
             };
-            if dragging_vdd && (lbtn_down || !st.shared.edge_guard_empty_vdd.load(Ordering::Relaxed))
-            {
-                st.overshoot = 0;
-                return false;
-            }
-
             let pl = st.shared.pc_left.load(Ordering::Relaxed);
             let pt = st.shared.pc_top.load(Ordering::Relaxed);
             let pr = st.shared.pc_right.load(Ordering::Relaxed);
@@ -607,6 +603,50 @@ unsafe extern "system" fn low_level_mouse_proc(
                     ms.pt.y <= pt + 1 && ms.pt.x >= pl + dead && ms.pt.x <= pr - dead
                 }
             };
+
+            let seamless = st.shared.seamless_window_mode.load(Ordering::Relaxed);
+            if seamless {
+                // Dragging an app window against the crossing edge teleports it into a native laptop window.
+                if lbtn_down && st.shared.dragging_window.load(Ordering::Relaxed) {
+                    if at_edge {
+                        st.overshoot += 2;
+                        if st.overshoot >= resist.max(16) {
+                            st.overshoot = 0;
+                            let up = [INPUT {
+                                r#type: INPUT_MOUSE,
+                                Anonymous: INPUT_0 {
+                                    mi: MOUSEINPUT {
+                                        dx: 0,
+                                        dy: 0,
+                                        mouseData: 0,
+                                        dwFlags: MOUSEEVENTF_LEFTUP,
+                                        time: 0,
+                                        dwExtraInfo: DUCKTAPE_EXTRA_INFO,
+                                    },
+                                },
+                            }];
+                            unsafe {
+                                let _ = SendInput(&up, std::mem::size_of::<INPUT>() as i32);
+                            }
+                            if let Some(cb) = st.on_signal.as_mut() {
+                                cb(CaptureActionSignal::TeleportActiveWindow);
+                            }
+                        }
+                    } else {
+                        st.overshoot = 0;
+                    }
+                    return false;
+                }
+            } else {
+                // Extended Monitor mode: yield the edge to Windows when MttVDD is actively hosting.
+                let vdd_active = st.shared.vdd_present.load(Ordering::Relaxed)
+                    && (!st.shared.edge_guard_empty_vdd.load(Ordering::Relaxed)
+                        || (lbtn_down && st.shared.dragging_window.load(Ordering::Relaxed)));
+                if vdd_active {
+                    st.overshoot = 0;
+                    return false;
+                }
+            }
 
             if at_edge {
                 st.overshoot += 2;

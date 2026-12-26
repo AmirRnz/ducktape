@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, encode_hex};
+use crate::config::{AppConfig, DisplayMode, encode_hex};
 use crate::os_setup::log_event;
 use ducktape_crypto::SessionCipher;
 use ducktape_input::capture::{CaptureActionSignal, CaptureLayout, spawn_capture_thread};
@@ -17,19 +17,26 @@ use ducktape_net::socket_opts::{opt_out_win11_timer_throttling, tune_tcp_stream}
 use ducktape_net::video_transport::{
     DecodedVideoFrame, VideoSender, run_video_receiver_with_drops,
 };
-use ducktape_protocol::{ControlMsg, DeviceRole, VIDEO_FLAG_KEYFRAME, VideoCodec};
+use ducktape_protocol::{
+    ControlMsg, DeviceRole, RWIN_INPUT_BTN_DOWN, RWIN_INPUT_BTN_UP, RWIN_INPUT_FOCUS_LOST,
+    RWIN_INPUT_HWHEEL, RWIN_INPUT_KEY_DOWN, RWIN_INPUT_KEY_UP, RWIN_INPUT_MOVE, RWIN_INPUT_WHEEL,
+    VIDEO_FLAG_KEYFRAME, VideoCodec,
+};
 use ducktape_video::capture::{CapturedOutput, DdaCapturer, WindowFallbackCapturer};
 use ducktape_video::ducktile::{DuckTileDecoder, DuckTileEncoder, TileRect};
 use ducktape_video::mf_h264::{MfH264Decoder, probe_gpu_capabilities};
-use ducktape_video::renderer::ProjectionViewer;
-use ducktape_video::vdd::pick_primary_and_virtual;
+use ducktape_video::renderer::{ProjectionViewer, ViewerEvent};
+use ducktape_video::vdd::{ensure_vdd_ready_for_resolution, pick_primary_and_virtual};
 use ducktape_video::watcher::{
-    SmartSleepWatcher, find_foreground_app_window, teleport_window_to_rect,
+    SmartSleepWatcher, bring_window_to_foreground, find_foreground_app_window,
+    get_window_bounds_raw, is_valid_app_window, resize_window_to_size,
+    restore_hidden_or_minimized_placement, restore_window_to_rect, stage_window_on_virtual,
+    teleport_window_to_rect,
 };
 use ducktape_video::{CodecPreference, HybridVideoEncoder};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::RECT;
@@ -57,11 +64,14 @@ pub struct SharedTelemetry {
     pub manual_disconnect: AtomicBool,
     pub force_disconnect_flag: AtomicBool,
     pub request_keyframe_flag: AtomicBool,
-    pub display_wake_meta: Mutex<(bool, String)>,
+    pub display_wake_meta: Mutex<(u16, u16, bool, String)>,
+    pub display_wake_gen: AtomicU64,
     pub discovered_peers: Mutex<Vec<OnlinePeerInfo>>,
     pub reload_flag: AtomicBool,
     pub wake_discovery_flag: AtomicBool,
     pub teleport_flag: AtomicBool,
+    pub return_window_flag: AtomicBool,
+    pub hosted_window_title: Mutex<String>,
     pub toggle_display_flag: AtomicBool,
     pub force_release_flag: AtomicBool,
     pub stop_flag: AtomicBool,
@@ -87,11 +97,14 @@ impl SharedTelemetry {
             manual_disconnect: AtomicBool::new(false),
             force_disconnect_flag: AtomicBool::new(false),
             request_keyframe_flag: AtomicBool::new(false),
-            display_wake_meta: Mutex::new((false, "Second Monitor".into())),
+            display_wake_meta: Mutex::new((1366, 768, false, "Second Monitor".into())),
+            display_wake_gen: AtomicU64::new(0),
             discovered_peers: Mutex::new(Vec::new()),
             reload_flag: AtomicBool::new(false),
             wake_discovery_flag: AtomicBool::new(false),
             teleport_flag: AtomicBool::new(false),
+            return_window_flag: AtomicBool::new(false),
+            hosted_window_title: Mutex::new(String::new()),
             toggle_display_flag: AtomicBool::new(false),
             force_release_flag: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
@@ -685,9 +698,10 @@ fn run_active_session(
     let mut capture_handle_opt = None;
     let mut _wifi_guard = None;
     let mut viewer_wake_flag: Option<Arc<AtomicBool>> = None;
+    let hosted_window: Arc<Mutex<Option<HostedWindow>>> = Arc::new(Mutex::new(None));
 
     if cfg.device_role() == DeviceRole::Server {
-        let (primary_mon, virtual_mon) =
+        let (primary_mon, mut virtual_mon) =
             pick_primary_and_virtual(Some(cfg.preferred_virtual_monitor.as_str()));
         let server_rect = primary_mon
             .as_ref()
@@ -698,6 +712,18 @@ fn run_active_session(
                 right: 1920,
                 bottom: 1080,
             });
+        let need_vdd_align = cfg.preferred_virtual_monitor.is_empty()
+            || virtual_mon.as_ref().is_none_or(|m| m.is_virtual_candidate);
+        if need_vdd_align
+            && let Some(m) =
+                ensure_vdd_ready_for_resolution(peer.screen_w, peer.screen_h, server_rect)
+        {
+            log_event(&format!(
+                "Virtual display aligned to client native {}x{}: {} ({}x{})",
+                peer.screen_w, peer.screen_h, m.device_string, m.width, m.height
+            ));
+            virtual_mon = Some(m);
+        }
         let layout = CaptureLayout {
             server_rect,
             client_w: i32::from(peer.screen_w.max(640)),
@@ -707,6 +733,7 @@ fn run_active_session(
             edge_resistance_px: cfg.edge_resistance_px,
             corner_deadzone_px: cfg.corner_deadzone_px,
             virtual_monitor_rect: virtual_mon.as_ref().map(|m| m.rect),
+            seamless_window_mode: cfg.display_mode == DisplayMode::SeamlessWindow,
         };
 
         let (prod, cons) = rtrb::RingBuffer::<CapturedInputEvent>::new(4096);
@@ -753,6 +780,7 @@ fn run_active_session(
         let vid_stop = Arc::clone(&session_stop);
         let vid_state = Arc::clone(&state);
         let vid_ctrl = Arc::clone(&ctrl_tx);
+        let vid_hosted = Arc::clone(&hosted_window);
         let peer_vid_addr = SocketAddr::new(IpAddr::V4(peer_ip), peer.video_port);
         let client_h264_hw = peer.h264_hw;
         let vid_thread = std::thread::Builder::new()
@@ -763,8 +791,10 @@ fn run_active_session(
                     vid_stop,
                     vid_ctrl,
                     shared_cap,
+                    vid_hosted,
                     video_cipher,
                     peer_vid_addr,
+                    server_rect,
                     virtual_mon.map(|m| m.rect),
                     client_h264_hw,
                 );
@@ -866,11 +896,12 @@ fn run_active_session(
         worker_threads.push(disp_thread);
     }
 
-    // Timeout-safe control loop with 5-second dead-peer watchdog
+    // Timeout-safe control loop with 8-second dead-peer watchdog
     let mut framed = FramedControlReader::new();
     let mut last_ping = Instant::now();
     let mut last_peer_rx = Instant::now();
     let mut end_reason = "stream closed";
+    let mut remote_win_injector = InputInjector::new();
 
     while !state.stop_flag.load(Ordering::Acquire)
         && !state.reload_flag.load(Ordering::Acquire)
@@ -880,8 +911,8 @@ fn run_active_session(
             end_reason = "manual disconnect";
             break;
         }
-        if last_peer_rx.elapsed() >= Duration::from_secs(5) {
-            end_reason = "peer heartbeat timeout (5s)";
+        if last_peer_rx.elapsed() >= Duration::from_secs(8) {
+            end_reason = "peer heartbeat timeout (8s)";
             break;
         }
         if state.force_release_flag.swap(false, Ordering::AcqRel)
@@ -922,11 +953,14 @@ fn run_active_session(
                         }
                     }
                     ControlMsg::DisplayWake {
+                        width,
+                        height,
                         seamless_window,
                         title,
-                        ..
                     } => {
-                        *state.display_wake_meta.lock().unwrap() = (seamless_window, title);
+                        *state.display_wake_meta.lock().unwrap() =
+                            (width, height, seamless_window, title);
+                        state.display_wake_gen.fetch_add(1, Ordering::AcqRel);
                         state.video_awake.store(true, Ordering::Release);
                         if let Some(wf) = &viewer_wake_flag {
                             wf.store(true, Ordering::Release);
@@ -946,6 +980,112 @@ fn run_active_session(
                             state.rtt_us.store(rtt_us, Ordering::Relaxed);
                         }
                         state.fps.store(u32::from(fps), Ordering::Relaxed);
+                    }
+                    ControlMsg::RemoteWindowInput {
+                        kind,
+                        x,
+                        y,
+                        param1,
+                        param2,
+                    } if cfg.device_role() == DeviceRole::Server => {
+                        let target = hosted_window.lock().unwrap().as_ref().and_then(|h| {
+                            is_valid_app_window(h.hwnd).then(|| {
+                                let (ox, oy) = get_window_bounds_raw(h.hwnd)
+                                    .map(|r| (r.left, r.top))
+                                    .unwrap_or(h.crop_origin);
+                                (h.hwnd, ox, oy)
+                            })
+                        });
+                        if let Some((hwnd, ox, oy)) = target {
+                            let sx = ox + x;
+                            let sy = oy + y;
+                            match kind {
+                                RWIN_INPUT_MOVE => {
+                                    remote_win_injector
+                                        .execute_batch(&[InjectCommand::MoveAbs { x: sx, y: sy }]);
+                                }
+                                RWIN_INPUT_BTN_DOWN => {
+                                    bring_window_to_foreground(hwnd);
+                                    remote_win_injector.execute_batch(&[
+                                        InjectCommand::MoveAbs { x: sx, y: sy },
+                                        InjectCommand::MouseButton {
+                                            button: param1 as u8,
+                                            down: true,
+                                            x: sx,
+                                            y: sy,
+                                            abs: true,
+                                        },
+                                    ]);
+                                }
+                                RWIN_INPUT_BTN_UP => {
+                                    remote_win_injector.execute_batch(&[
+                                        InjectCommand::MoveAbs { x: sx, y: sy },
+                                        InjectCommand::MouseButton {
+                                            button: param1 as u8,
+                                            down: false,
+                                            x: sx,
+                                            y: sy,
+                                            abs: true,
+                                        },
+                                    ]);
+                                }
+                                RWIN_INPUT_WHEEL => {
+                                    remote_win_injector.execute_batch(&[
+                                        InjectCommand::MoveAbs { x: sx, y: sy },
+                                        InjectCommand::Wheel {
+                                            delta: param1 as i16,
+                                            horizontal: false,
+                                        },
+                                    ]);
+                                }
+                                RWIN_INPUT_HWHEEL => {
+                                    remote_win_injector.execute_batch(&[
+                                        InjectCommand::MoveAbs { x: sx, y: sy },
+                                        InjectCommand::Wheel {
+                                            delta: param1 as i16,
+                                            horizontal: true,
+                                        },
+                                    ]);
+                                }
+                                RWIN_INPUT_KEY_DOWN => {
+                                    bring_window_to_foreground(hwnd);
+                                    remote_win_injector.execute_batch(&[InjectCommand::Key {
+                                        scan: param1,
+                                        flags: param2,
+                                        down: true,
+                                    }]);
+                                }
+                                RWIN_INPUT_KEY_UP => {
+                                    remote_win_injector.execute_batch(&[InjectCommand::Key {
+                                        scan: param1,
+                                        flags: param2,
+                                        down: false,
+                                    }]);
+                                }
+                                RWIN_INPUT_FOCUS_LOST => {
+                                    remote_win_injector.release_all();
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    ControlMsg::RemoteWindowResize { width, height }
+                        if cfg.device_role() == DeviceRole::Server =>
+                    {
+                        let info = hosted_window
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|h| (h.hwnd, h.vdd_rect));
+                        if let Some((hwnd, vr)) = info
+                            && resize_window_to_size(hwnd, i32::from(width), i32::from(height), vr)
+                        {
+                            state.request_keyframe_flag.store(true, Ordering::Release);
+                        }
+                    }
+                    ControlMsg::RemoteWindowClose if cfg.device_role() == DeviceRole::Server => {
+                        remote_win_injector.release_all();
+                        state.return_window_flag.store(true, Ordering::Release);
                     }
                     _ => {}
                 }
@@ -979,11 +1119,146 @@ fn run_active_session(
     for h in worker_threads {
         let _ = h.join();
     }
+    remote_win_injector.release_all();
+    if let Some(h) = hosted_window.lock().unwrap().take() {
+        let _ = restore_window_to_rect(h.hwnd, h.orig_rect);
+    }
+    *state.hosted_window_title.lock().unwrap() = String::new();
     state.linked.store(false, Ordering::Release);
     state.video_awake.store(false, Ordering::Release);
     state.fps.store(0, Ordering::Relaxed);
     *state.connected_peer_id.lock().unwrap() = None;
     *state.active_codec.lock().unwrap() = "Idle".into();
+}
+
+#[derive(Clone, Debug)]
+struct HostedWindow {
+    hwnd: isize,
+    title: String,
+    orig_rect: RECT,
+    crop_origin: (i32, i32),
+    vdd_rect: Option<RECT>,
+}
+
+fn clamp_rect_to_primary(r: RECT, primary: RECT) -> RECT {
+    let pw = (primary.right - primary.left).max(320);
+    let ph = (primary.bottom - primary.top).max(240);
+    let w = (r.right - r.left).clamp(240, pw);
+    let h = (r.bottom - r.top).clamp(180, ph);
+    let max_x = (primary.right - w).max(primary.left);
+    let max_y = (primary.bottom - h).max(primary.top);
+    let left = r.left.clamp(primary.left, max_x);
+    let top = r.top.clamp(primary.top, max_y);
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
+struct CropFrameMeta {
+    w: u16,
+    h: u16,
+    origin: (i32, i32),
+    rel: (usize, usize),
+}
+
+fn crop_bgra_frame(
+    src: &[u8],
+    src_w: u16,
+    src_h: u16,
+    win_rect: RECT,
+    vdd_rect: RECT,
+    dst: &mut Vec<u8>,
+) -> Option<CropFrameMeta> {
+    let sw = i32::from(src_w);
+    let sh = i32::from(src_h);
+    if sw < 2 || sh < 2 || src.len() < (sw as usize) * (sh as usize) * 4 {
+        return None;
+    }
+    let rx0 = (win_rect.left - vdd_rect.left).clamp(0, sw - 2);
+    let ry0 = (win_rect.top - vdd_rect.top).clamp(0, sh - 2);
+    let rx1 = (win_rect.right - vdd_rect.left).clamp(rx0 + 2, sw);
+    let ry1 = (win_rect.bottom - vdd_rect.top).clamp(ry0 + 2, sh);
+    let cw = (rx1 - rx0) as u16;
+    let ch = (ry1 - ry0) as u16;
+    let ux0 = rx0 as usize;
+    let uy0 = ry0 as usize;
+    let src_stride = usize::from(src_w) * 4;
+    let row_bytes = usize::from(cw) * 4;
+    dst.resize(row_bytes * usize::from(ch), 0);
+    for row in 0..usize::from(ch) {
+        let s_off = (uy0 + row) * src_stride + ux0 * 4;
+        let d_off = row * row_bytes;
+        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+    Some(CropFrameMeta {
+        w: cw,
+        h: ch,
+        origin: (vdd_rect.left + rx0, vdd_rect.top + ry0),
+        rel: (ux0, uy0),
+    })
+}
+
+fn translate_dirty_rects(
+    dirty: &[TileRect],
+    rel_x: usize,
+    rel_y: usize,
+    crop_w: u16,
+    crop_h: u16,
+) -> Vec<TileRect> {
+    let cx0 = rel_x as i32;
+    let cy0 = rel_y as i32;
+    let cx1 = cx0 + i32::from(crop_w);
+    let cy1 = cy0 + i32::from(crop_h);
+    let mut out = Vec::with_capacity(dirty.len());
+    for r in dirty {
+        let x0 = i32::from(r.x).max(cx0);
+        let y0 = i32::from(r.y).max(cy0);
+        let x1 = (i32::from(r.x) + i32::from(r.w)).min(cx1);
+        let y1 = (i32::from(r.y) + i32::from(r.h)).min(cy1);
+        if x1 > x0 && y1 > y0 {
+            out.push(TileRect {
+                x: (x0 - cx0) as u16,
+                y: (y0 - cy0) as u16,
+                w: (x1 - x0) as u16,
+                h: (y1 - y0) as u16,
+            });
+        }
+    }
+    out
+}
+
+fn encode_tile_capped(
+    enc: &mut DuckTileEncoder,
+    bgra: &[u8],
+    w: u16,
+    dirty: &[TileRect],
+    force_kf: bool,
+) -> Option<(VideoCodec, u8, Vec<u8>)> {
+    let (mut codec, mut payload) =
+        enc.encode_frame(bgra, usize::from(w) * 4, &[], dirty, force_kf, false);
+    if force_kf && payload.len() > 200 * 1126 {
+        enc.invalidate();
+        let (mc, mp) = enc.encode_frame(bgra, usize::from(w) * 4, &[], dirty, true, true);
+        if !mp.is_empty() && mp.len() < payload.len() {
+            codec = mc;
+            payload = mp;
+        }
+    }
+    if payload.is_empty() {
+        return None;
+    }
+    let flags = if force_kf { VIDEO_FLAG_KEYFRAME } else { 0 };
+    Some((codec, flags, payload))
+}
+
+fn send_ctrl_msg(ctrl_tx: &Mutex<(TcpStream, SessionCipher)>, msg: &ControlMsg) {
+    if let Ok(mut g) = ctrl_tx.lock() {
+        let (ref mut s, ref mut c) = *g;
+        let _ = send_encrypted(s, c, msg);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -992,40 +1267,76 @@ fn run_host_video_loop(
     stop: Arc<AtomicBool>,
     ctrl_tx: Arc<Mutex<(TcpStream, SessionCipher)>>,
     shared_cap: Arc<ducktape_input::capture::SharedCaptureState>,
+    hosted_window: Arc<Mutex<Option<HostedWindow>>>,
     video_cipher: SessionCipher,
     peer_vid_addr: SocketAddr,
+    server_rect: RECT,
     mut virtual_rect: Option<RECT>,
     client_h264_hw: bool,
 ) {
     let Ok(mut sender) = VideoSender::connect(0, peer_vid_addr, video_cipher) else {
         return;
     };
-    let mut watcher = virtual_rect.map(SmartSleepWatcher::new);
+    let mut watcher = SmartSleepWatcher::new(virtual_rect);
     let mut dda: Option<DdaCapturer> = None;
     let mut hybrid: Option<HybridVideoEncoder> = None;
+    let mut win_tile_enc: Option<DuckTileEncoder> = None;
+    let mut crop_buf: Vec<u8> = Vec::new();
+    let mut win_gen: u32 = 1;
+    let mut last_win_dims: (u16, u16) = (0, 0);
     let mut last_vdd_probe = Instant::now();
 
     // Zero-driver fallback window stream state
-    let mut fallback_win: Option<(WindowFallbackCapturer, DuckTileEncoder, String)> = None;
+    let mut fallback_win: Option<WindowFallbackCapturer> = None;
     let mut was_awake = false;
     let mut pending_kf = false;
     let mut fps_count = 0u32;
     let mut fps_timer = Instant::now();
 
+    let return_hosted = |hosted_arc: &Mutex<Option<HostedWindow>>,
+                         win_state: &SharedTelemetry,
+                         ctrl: &Mutex<(TcpStream, SessionCipher)>,
+                         fallback: &mut Option<WindowFallbackCapturer>,
+                         awake_flag: &mut bool,
+                         last_dims: &mut (u16, u16)| {
+        if let Some(h) = hosted_arc.lock().unwrap().take() {
+            let _ = restore_window_to_rect(h.hwnd, h.orig_rect);
+            log_event(&format!("Returned window to PC: {}", h.title));
+        }
+        *win_state.hosted_window_title.lock().unwrap() = String::new();
+        *fallback = None;
+        *last_dims = (0, 0);
+        if *awake_flag {
+            *awake_flag = false;
+            win_state.video_awake.store(false, Ordering::Release);
+            win_state.fps.store(0, Ordering::Relaxed);
+            *win_state.active_codec.lock().unwrap() = "Idle".into();
+            send_ctrl_msg(ctrl, &ControlMsg::DisplaySleep);
+        }
+    };
+
     while !stop.load(Ordering::Acquire) {
         let cfg_snap = state.config.lock().unwrap().clone();
         let force_kf = state.request_keyframe_flag.swap(false, Ordering::AcqRel);
+        if force_kf {
+            pending_kf = true;
+        }
+        let is_seamless = cfg_snap.display_mode == DisplayMode::SeamlessWindow;
+        shared_cap
+            .seamless_window_mode
+            .store(is_seamless, Ordering::Release);
 
         if virtual_rect.is_none() && last_vdd_probe.elapsed() >= Duration::from_secs(3) {
             last_vdd_probe = Instant::now();
-            let (_, vmon) = pick_primary_and_virtual(Some(cfg_snap.preferred_virtual_monitor.as_str()));
+            let (_, vmon) =
+                pick_primary_and_virtual(Some(cfg_snap.preferred_virtual_monitor.as_str()));
             if let Some(m) = vmon {
                 log_event(&format!(
                     "Detected newly attached virtual display: {} ({}x{})",
                     m.device_string, m.width, m.height
                 ));
                 virtual_rect = Some(m.rect);
-                watcher = Some(SmartSleepWatcher::new(m.rect));
+                watcher.set_virtual_rect(m.rect);
                 shared_cap.vdd_left.store(m.rect.left, Ordering::Release);
                 shared_cap.vdd_top.store(m.rect.top, Ordering::Release);
                 shared_cap.vdd_right.store(m.rect.right, Ordering::Release);
@@ -1034,59 +1345,195 @@ fn run_host_video_loop(
             }
         }
 
-        if state.teleport_flag.swap(false, Ordering::AcqRel) {
-            if let Some(vr) = virtual_rect {
-                if let Some((hwnd, _, _)) = find_foreground_app_window() {
-                    let _ = teleport_window_to_rect(hwnd, vr);
-                }
-            } else if fallback_win.is_some() {
-                fallback_win = None;
-            } else if let Some((hwnd, title, _)) = find_foreground_app_window()
-                && let Ok(cap) = WindowFallbackCapturer::new(hwnd)
-            {
-                fallback_win = Some((cap, DuckTileEncoder::new(1280, 720), title));
-            }
-        }
+        let pres = watcher.poll();
+        shared_cap
+            .dragging_window
+            .store(pres.is_dragging, Ordering::Release);
 
-        // Handle Zero-Driver Single-Window Stream fallback if active
-        if let Some((ref mut wcap, ref mut tenc, ref title)) = fallback_win {
-            if !was_awake {
-                was_awake = true;
-                state.video_awake.store(true, Ordering::Release);
-                if let Ok(mut g) = ctrl_tx.lock() {
-                    let (ref mut s, ref mut c) = *g;
-                    let _ = send_encrypted(
-                        s,
-                        c,
-                        &ControlMsg::DisplayWake {
-                            width: 1280,
-                            height: 720,
-                            seamless_window: true,
-                            title: title.clone(),
-                        },
-                    );
+        if is_seamless {
+            if state.return_window_flag.swap(false, Ordering::AcqRel) {
+                return_hosted(
+                    &hosted_window,
+                    &state,
+                    &ctrl_tx,
+                    &mut fallback_win,
+                    &mut was_awake,
+                    &mut last_win_dims,
+                );
+                continue;
+            }
+
+            if state.teleport_flag.swap(false, Ordering::AcqRel) {
+                let fg = find_foreground_app_window();
+                let prev = hosted_window.lock().unwrap().take();
+                if let Some(p) = prev {
+                    let _ = restore_window_to_rect(p.hwnd, p.orig_rect);
+                    log_event(&format!("Returned window to PC: {}", p.title));
+                    if fg.as_ref().is_none_or(|(h, _, _)| *h == p.hwnd) {
+                        *state.hosted_window_title.lock().unwrap() = String::new();
+                        fallback_win = None;
+                        last_win_dims = (0, 0);
+                        if was_awake {
+                            was_awake = false;
+                            state.video_awake.store(false, Ordering::Release);
+                            state.fps.store(0, Ordering::Relaxed);
+                            *state.active_codec.lock().unwrap() = "Idle".into();
+                            send_ctrl_msg(&ctrl_tx, &ControlMsg::DisplaySleep);
+                        }
+                        continue;
+                    }
+                }
+
+                if let Some((hwnd, title, orig_rect)) = fg {
+                    let clean_title = if title.is_empty() {
+                        "App Window".into()
+                    } else {
+                        title
+                    };
+                    if let Some(vr) = virtual_rect {
+                        if dda.is_none() {
+                            match DdaCapturer::for_monitor_rect(vr) {
+                                Ok(cap) => dda = Some(cap),
+                                Err(e) => {
+                                    log_event(&format!(
+                                        "DdaCapturer init failed for seamless window: {e}"
+                                    ));
+                                }
+                            }
+                        }
+                        if dda.is_some()
+                            && let Some(staged) = stage_window_on_virtual(hwnd, vr)
+                        {
+                            let cw = (staged.right - staged.left)
+                                .clamp(240, (vr.right - vr.left).max(240))
+                                as u16;
+                            let ch = (staged.bottom - staged.top)
+                                .clamp(180, (vr.bottom - vr.top).max(180))
+                                as u16;
+                            *hosted_window.lock().unwrap() = Some(HostedWindow {
+                                hwnd,
+                                title: clean_title.clone(),
+                                orig_rect: clamp_rect_to_primary(orig_rect, server_rect),
+                                crop_origin: (staged.left, staged.top),
+                                vdd_rect: Some(vr),
+                            });
+                            *state.hosted_window_title.lock().unwrap() = clean_title.clone();
+                            fallback_win = None;
+                            win_tile_enc = Some(DuckTileEncoder::new(cw, ch));
+                            last_win_dims = (cw, ch);
+                            pending_kf = true;
+                            was_awake = true;
+                            state.video_awake.store(true, Ordering::Release);
+                            send_ctrl_msg(
+                                &ctrl_tx,
+                                &ControlMsg::DisplayWake {
+                                    width: cw,
+                                    height: ch,
+                                    seamless_window: true,
+                                    title: clean_title.clone(),
+                                },
+                            );
+                            log_event(&format!(
+                                "Hosting seamless window: {clean_title} ({cw}x{ch})"
+                            ));
+                        }
+                    }
+                    if hosted_window.lock().unwrap().is_none()
+                        && let Ok(cap) = WindowFallbackCapturer::new(hwnd)
+                    {
+                        let cw = (orig_rect.right - orig_rect.left).clamp(320, 1920) as u16;
+                        let ch = (orig_rect.bottom - orig_rect.top).clamp(240, 1080) as u16;
+                        *hosted_window.lock().unwrap() = Some(HostedWindow {
+                            hwnd,
+                            title: clean_title.clone(),
+                            orig_rect: clamp_rect_to_primary(orig_rect, server_rect),
+                            crop_origin: (orig_rect.left, orig_rect.top),
+                            vdd_rect: None,
+                        });
+                        *state.hosted_window_title.lock().unwrap() = clean_title.clone();
+                        fallback_win = Some(cap);
+                        win_tile_enc = Some(DuckTileEncoder::new(cw, ch));
+                        last_win_dims = (cw, ch);
+                        pending_kf = true;
+                        was_awake = true;
+                        state.video_awake.store(true, Ordering::Release);
+                        send_ctrl_msg(
+                            &ctrl_tx,
+                            &ControlMsg::DisplayWake {
+                                width: cw,
+                                height: ch,
+                                seamless_window: true,
+                                title: clean_title.clone(),
+                            },
+                        );
+                        log_event(&format!("Hosting fallback window: {clean_title}"));
+                    }
                 }
             }
-            if force_kf {
-                tenc.invalidate();
+
+            let active_hwnd = hosted_window
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|h| (h.hwnd, h.title.clone()));
+            let Some((hwnd, h_title)) = active_hwnd else {
+                std::thread::sleep(Duration::from_millis(40));
+                if fps_timer.elapsed() >= Duration::from_secs(1) {
+                    state.fps.store(0, Ordering::Relaxed);
+                    fps_count = 0;
+                    fps_timer = Instant::now();
+                }
+                continue;
+            };
+
+            if !is_valid_app_window(hwnd) {
+                if let Some(h) = hosted_window.lock().unwrap().take() {
+                    if restore_hidden_or_minimized_placement(h.hwnd, h.orig_rect) {
+                        log_event(&format!(
+                            "Hosted window minimized/hidden on PC (placement restored): {}",
+                            h.title
+                        ));
+                    } else {
+                        log_event(&format!("Hosted window closed on PC: {}", h.title));
+                    }
+                }
+                *state.hosted_window_title.lock().unwrap() = String::new();
+                fallback_win = None;
+                last_win_dims = (0, 0);
+                was_awake = false;
+                state.video_awake.store(false, Ordering::Release);
+                state.fps.store(0, Ordering::Relaxed);
+                *state.active_codec.lock().unwrap() = "Idle".into();
+                send_ctrl_msg(&ctrl_tx, &ControlMsg::DisplaySleep);
+                continue;
             }
-            match wcap.capture() {
-                Ok((w, h, bgra)) => {
-                    tenc.resize(w, h);
+
+            if let Some(wcap) = fallback_win.as_mut() {
+                if let Ok((w, h, bgra)) = wcap.capture() {
+                    let enc = win_tile_enc.get_or_insert_with(|| DuckTileEncoder::new(w, h));
+                    let size_changed = last_win_dims != (w, h);
+                    if size_changed {
+                        enc.resize(w, h);
+                        last_win_dims = (w, h);
+                        send_ctrl_msg(
+                            &ctrl_tx,
+                            &ControlMsg::DisplayWake {
+                                width: w,
+                                height: h,
+                                seamless_window: true,
+                                title: h_title,
+                            },
+                        );
+                    }
                     let dirty = [TileRect { x: 0, y: 0, w, h }];
-                    let (codec, payload) = tenc.encode_frame(
-                        &bgra,
-                        usize::from(w) * 4,
-                        &[],
-                        &dirty,
-                        force_kf,
-                        false,
-                    );
-                    if !payload.is_empty() {
+                    if let Some((codec, flags, payload)) =
+                        encode_tile_capped(enc, &bgra, w, &dirty, pending_kf || size_changed)
+                    {
+                        win_gen = win_gen.wrapping_add(1);
                         let _ = sender.send_frame(
-                            1,
+                            win_gen,
                             codec,
-                            VIDEO_FLAG_KEYFRAME,
+                            flags,
                             w,
                             h,
                             0,
@@ -1094,31 +1541,127 @@ fn run_host_video_loop(
                             &payload,
                             cfg_snap.fec_percent,
                         );
-                        *state.active_codec.lock().unwrap() = "DuckTile (Window)".into();
+                        *state.active_codec.lock().unwrap() = "DuckTile 4:4:4".into();
                         fps_count += 1;
+                        pending_kf = false;
                     }
                 }
-                Err(_) => {
-                    fallback_win = None;
+                std::thread::sleep(Duration::from_millis(16));
+            } else if let (Some(cap), Some(vr)) = (dda.as_mut(), virtual_rect) {
+                let win_bounds = get_window_bounds_raw(hwnd).unwrap_or(vr);
+                let out_res = cap.capture_next(16, true);
+                let mut send_crop = |src_bgra: &[u8], raw_dirty: &[TileRect], mut force: bool| -> bool {
+                    let Some(CropFrameMeta {
+                        w: cw,
+                        h: ch,
+                        origin: crop_orig,
+                        rel: (ux0, uy0),
+                    }) = crop_bgra_frame(
+                        src_bgra,
+                        cap.width,
+                        cap.height,
+                        win_bounds,
+                        vr,
+                        &mut crop_buf,
+                    ) else {
+                        return false;
+                    };
+                    if let Some(h) = hosted_window.lock().unwrap().as_mut() {
+                        h.crop_origin = crop_orig;
+                    }
+                    let enc = win_tile_enc.get_or_insert_with(|| DuckTileEncoder::new(cw, ch));
+                    let size_changed = last_win_dims != (cw, ch);
+                    if size_changed {
+                        enc.resize(cw, ch);
+                        last_win_dims = (cw, ch);
+                        force = true;
+                        send_ctrl_msg(
+                            &ctrl_tx,
+                            &ControlMsg::DisplayWake {
+                                width: cw,
+                                height: ch,
+                                seamless_window: true,
+                                title: h_title.clone(),
+                            },
+                        );
+                    }
+                    let local_dirty = if force || raw_dirty.is_empty() {
+                        vec![TileRect {
+                            x: 0,
+                            y: 0,
+                            w: cw,
+                            h: ch,
+                        }]
+                    } else {
+                        translate_dirty_rects(raw_dirty, ux0, uy0, cw, ch)
+                    };
+                    if local_dirty.is_empty() && !force {
+                        return false;
+                    }
+                    if let Some((codec, flags, payload)) =
+                        encode_tile_capped(enc, &crop_buf, cw, &local_dirty, force)
+                    {
+                        win_gen = win_gen.wrapping_add(1);
+                        let _ = sender.send_frame(
+                            win_gen,
+                            codec,
+                            flags,
+                            cw,
+                            ch,
+                            0,
+                            0,
+                            &payload,
+                            cfg_snap.fec_percent,
+                        );
+                        *state.active_codec.lock().unwrap() = match codec {
+                            VideoCodec::DuckTileLossless => "DuckTile 4:4:4".into(),
+                            VideoCodec::DuckTileMotion => "DuckTile Motion".into(),
+                            VideoCodec::H264AnnexB => "H.264".into(),
+                        };
+                        fps_count += 1;
+                        return true;
+                    }
+                    false
+                };
+                match out_res {
+                    Ok(CapturedOutput::Timeout) | Ok(CapturedOutput::CursorOnly { .. }) => {
+                        if pending_kf
+                            && let Some(bgra) = cap.last_frame_bgra()
+                            && send_crop(bgra, &[], true)
+                        {
+                            pending_kf = false;
+                        }
+                    }
+                    Ok(CapturedOutput::Frame { bgra, dirty, .. }) => {
+                        if send_crop(&bgra, &dirty, pending_kf) {
+                            pending_kf = false;
+                        }
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
             }
+
             if fps_timer.elapsed() >= Duration::from_secs(1) {
                 state.fps.store(fps_count, Ordering::Relaxed);
                 fps_count = 0;
                 fps_timer = Instant::now();
             }
-            std::thread::sleep(Duration::from_millis(16));
             continue;
         }
 
-        // Virtual Monitor Smart-Sleep path
+        // Extended Monitor mode
+        if state.teleport_flag.swap(false, Ordering::AcqRel)
+            && let Some(vr) = virtual_rect
+            && let Some((hwnd, _, _)) = find_foreground_app_window()
+        {
+            let _ = teleport_window_to_rect(hwnd, vr);
+        }
+
         let mut awake_now = false;
         let mut wake_title = String::new();
-        if let Some(w) = watcher.as_mut() {
-            let pres = w.poll();
-            shared_cap
-                .dragging_window
-                .store(pres.is_dragging, Ordering::Release);
+        if virtual_rect.is_some() {
             if cfg_snap.smart_sleep_vdd {
                 awake_now = pres.any_window_on_virtual;
                 wake_title = pres.top_title;
@@ -1153,19 +1696,15 @@ fn run_host_video_loop(
                             dda = Some(cap);
                             hybrid = Some(enc);
                             log_event(&format!("Virtual display woke ({w}x{h})"));
-                            if let Ok(mut g) = ctrl_tx.lock() {
-                                let (ref mut s, ref mut c) = *g;
-                                let _ = send_encrypted(
-                                    s,
-                                    c,
-                                    &ControlMsg::DisplayWake {
-                                        width: w,
-                                        height: h,
-                                        seamless_window: false,
-                                        title: wake_title,
-                                    },
-                                );
-                            }
+                            send_ctrl_msg(
+                                &ctrl_tx,
+                                &ControlMsg::DisplayWake {
+                                    width: w,
+                                    height: h,
+                                    seamless_window: false,
+                                    title: wake_title,
+                                },
+                            );
                         }
                         Err(e) => {
                             log_event(&format!("DdaCapturer init failed for virtual display: {e}"));
@@ -1178,10 +1717,7 @@ fn run_host_video_loop(
                 state.fps.store(0, Ordering::Relaxed);
                 *state.active_codec.lock().unwrap() = "Sleeping (0%)".into();
                 log_event("Virtual display went to sleep (0% load)");
-                if let Ok(mut g) = ctrl_tx.lock() {
-                    let (ref mut s, ref mut c) = *g;
-                    let _ = send_encrypted(s, c, &ControlMsg::DisplaySleep);
-                }
+                send_ctrl_msg(&ctrl_tx, &ControlMsg::DisplaySleep);
             }
         }
 
@@ -1288,7 +1824,7 @@ fn run_client_viewer_loop(
     mon_rect: RECT,
     flip_safe: bool,
 ) {
-    let Ok(mut viewer) = ProjectionViewer::create(mon_rect, flip_safe) else {
+    let Ok((mut viewer, viewer_rx)) = ProjectionViewer::create(mon_rect, flip_safe) else {
         log_event("ProjectionViewer::create failed");
         return;
     };
@@ -1301,34 +1837,76 @@ fn run_client_viewer_loop(
     let mut last_frame_at = Instant::now();
     let mut last_kf_req = Instant::now() - Duration::from_secs(2);
     let mut was_showing = false;
+    let mut was_gen = 0u64;
 
     while !stop.load(Ordering::Acquire) {
         if state.toggle_display_flag.swap(false, Ordering::AcqRel) {
             peek_native = !peek_native;
         }
         let should_show = wake_flag.load(Ordering::Acquire) && !peek_native;
-        if should_show != was_showing {
+        let cur_gen = state.display_wake_gen.load(Ordering::Acquire);
+        if should_show != was_showing || (should_show && cur_gen != was_gen) {
             was_showing = should_show;
-            let (seamless, title) = state.display_wake_meta.lock().unwrap().clone();
-            viewer.set_borderless(!seamless);
-            viewer.set_visible(should_show, Some(&title));
+            was_gen = cur_gen;
             if should_show {
+                let (w, h, seamless, title) = state.display_wake_meta.lock().unwrap().clone();
+                viewer.configure_window(!seamless, w, h, &title);
+                viewer.set_visible(true, Some(&title));
                 last_frame_at = Instant::now();
+            } else {
+                viewer.set_visible(false, None);
             }
         }
         viewer.pump_messages();
+
+        while let Ok(ev) = viewer_rx.try_recv() {
+            match ev {
+                ViewerEvent::Input {
+                    kind,
+                    x,
+                    y,
+                    param1,
+                    param2,
+                } => {
+                    send_ctrl_msg(
+                        &ctrl_tx,
+                        &ControlMsg::RemoteWindowInput {
+                            kind,
+                            x,
+                            y,
+                            param1,
+                            param2,
+                        },
+                    );
+                }
+                ViewerEvent::Resized { width, height } => {
+                    send_ctrl_msg(
+                        &ctrl_tx,
+                        &ControlMsg::RemoteWindowResize { width, height },
+                    );
+                }
+                ViewerEvent::Closed => {
+                    wake_flag.store(false, Ordering::Release);
+                    state.video_awake.store(false, Ordering::Release);
+                    was_showing = false;
+                    was_gen = state.display_wake_gen.load(Ordering::Acquire);
+                    send_ctrl_msg(&ctrl_tx, &ControlMsg::RemoteWindowClose);
+                }
+            }
+        }
 
         let frame_opt = {
             let (lock, cv) = &*latest_slot;
             let mut g = lock.lock().unwrap();
             if g.is_none() {
-                let (ng, _) = cv.wait_timeout(g, Duration::from_millis(40)).unwrap();
+                let (ng, _) = cv.wait_timeout(g, Duration::from_millis(25)).unwrap();
                 g = ng;
             }
             g.take()
         };
 
         if let Some(frame) = frame_opt {
+            let draw_cursor = !state.display_wake_meta.lock().unwrap().2;
             match frame.codec {
                 VideoCodec::DuckTileLossless | VideoCodec::DuckTileMotion => {
                     if tile_dec.decode_into_canvas(&frame.payload).is_ok() {
@@ -1345,7 +1923,7 @@ fn run_client_viewer_loop(
                             &tile_dec.canvas_bgra,
                             frame.cursor_x,
                             frame.cursor_y,
-                            true,
+                            draw_cursor,
                         );
                         fps_count += 1;
                     }
@@ -1365,7 +1943,7 @@ fn run_client_viewer_loop(
                             &h264_bgra,
                             frame.cursor_x,
                             frame.cursor_y,
-                            true,
+                            draw_cursor,
                         );
                         fps_count += 1;
                     }
@@ -1377,10 +1955,7 @@ fn run_client_viewer_loop(
             && last_kf_req.elapsed() >= Duration::from_secs(1)
         {
             last_kf_req = Instant::now();
-            if let Ok(mut g) = ctrl_tx.lock() {
-                let (ref mut s, ref mut c) = *g;
-                let _ = send_encrypted(s, c, &ControlMsg::RequestKeyframe);
-            }
+            send_ctrl_msg(&ctrl_tx, &ControlMsg::RequestKeyframe);
         }
 
         if fps_timer.elapsed() >= Duration::from_secs(1) {

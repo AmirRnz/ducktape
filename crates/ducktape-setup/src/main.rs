@@ -324,7 +324,7 @@ fn write_uninstall_registry(
         };
 
         set_sz("DisplayName", "DuckTape (Software KVM & Virtual Display)");
-        set_sz("DisplayVersion", "0.2.0");
+        set_sz("DisplayVersion", "0.3.0");
         set_sz("Publisher", "AmirRnz");
         set_sz("URLInfoAbout", "https://github.com/AmirRnz/ducktape");
         set_sz("DisplayIcon", &exe.to_string_lossy());
@@ -843,7 +843,7 @@ fn render_setup_ui(st: &mut SetupUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            "v0.2.0  ·  MIT Open Source  ·  Windows x64",
+            "v0.3.0  ·  MIT Open Source  ·  Windows x64",
             D2D_RECT_F {
                 left: 90.0,
                 top: 46.0,

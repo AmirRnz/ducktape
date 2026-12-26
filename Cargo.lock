@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "ducktape-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ducktape-crypto",
  "ducktape-input",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "ducktape-crypto"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chacha20poly1305",
  "hkdf",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "ducktape-input"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ducktape-crypto",
  "ducktape-net",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "ducktape-net"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ducktape-crypto",
  "ducktape-protocol",
@@ -191,14 +191,14 @@ dependencies = [
 
 [[package]]
 name = "ducktape-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ducktape-setup"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "lz4_flex",
  "sha2",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "ducktape-video"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ducktape-protocol",
  "lz4_flex",

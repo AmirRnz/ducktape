@@ -145,11 +145,15 @@ pub fn install_autostart() -> Result<String, String> {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".into());
 
-    let user = std::env::var("USERDOMAIN")
+    let domain = std::env::var("USERDOMAIN")
         .ok()
-        .zip(std::env::var("USERNAME").ok())
-        .map(|(d, u)| format!("{d}\\{u}"))
-        .unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_else(|_| "Users".into()));
+        .filter(|d| !d.is_empty() && !d.eq_ignore_ascii_case("WORKGROUP"))
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|c| !c.is_empty()));
+    let user = match (domain, std::env::var("USERNAME").ok()) {
+        (Some(d), Some(u)) => format!("{d}\\{u}"),
+        (None, Some(u)) => u,
+        _ => "Users".into(),
+    };
 
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>

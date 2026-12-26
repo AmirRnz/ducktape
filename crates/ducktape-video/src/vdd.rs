@@ -12,10 +12,13 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDeviceRegistryPropertyW,
     SetupDiSetDeviceRegistryPropertyW, UpdateDriverForPlugAndPlayDevicesW,
 };
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{LPARAM, POINTL, RECT};
 use windows::Win32::Graphics::Gdi::{
-    DEVMODEW, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW, EnumDisplayMonitors,
-    EnumDisplaySettingsW, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    CDS_NORESET, CDS_TYPE, CDS_UPDATEREGISTRY, ChangeDisplaySettingsExW, DEVMODEW,
+    DISP_CHANGE_SUCCESSFUL, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, DM_BITSPERPEL,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS,
+    ENUM_DISPLAY_SETTINGS_MODE, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsW,
+    GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -40,12 +43,12 @@ const DEFAULT_VDD_SETTINGS_XML: &str = r#"<?xml version='1.0' encoding='utf-8'?>
     <g_refresh_rate>60</g_refresh_rate>
   </global>
   <resolutions>
-    <resolution><width>1024</width><height>768</height><refresh_rate>60</refresh_rate></resolution>
-    <resolution><width>1280</width><height>720</height><refresh_rate>60</refresh_rate></resolution>
-    <resolution><width>1366</width><height>768</height><refresh_rate>60</refresh_rate></resolution>
-    <resolution><width>1440</width><height>900</height><refresh_rate>60</refresh_rate></resolution>
-    <resolution><width>1600</width><height>900</height><refresh_rate>60</refresh_rate></resolution>
     <resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>
+    <resolution><width>1366</width><height>768</height><refresh_rate>60</refresh_rate></resolution>
+    <resolution><width>1600</width><height>900</height><refresh_rate>60</refresh_rate></resolution>
+    <resolution><width>1440</width><height>900</height><refresh_rate>60</refresh_rate></resolution>
+    <resolution><width>1280</width><height>720</height><refresh_rate>60</refresh_rate></resolution>
+    <resolution><width>1024</width><height>768</height><refresh_rate>60</refresh_rate></resolution>
     <resolution><width>2560</width><height>1440</height><refresh_rate>60</refresh_rate></resolution>
     <resolution><width>3840</width><height>2160</height><refresh_rate>60</refresh_rate></resolution>
   </resolutions>
@@ -233,6 +236,153 @@ pub fn pick_primary_and_virtual(
             .or_else(|| mons.iter().find(|m| !m.is_primary).cloned())
     };
     (primary, virtual_mon)
+}
+
+/// Ensure a Virtual Display Driver adapter (e.g. MttVDD) is attached to the Windows desktop
+/// and configured to match the client's native resolution `(target_w x target_h)`.
+pub fn ensure_vdd_ready_for_resolution(
+    target_w: u16,
+    target_h: u16,
+    primary_rect: RECT,
+) -> Option<MonitorInfo> {
+    let tw = u32::from(target_w.max(640));
+    let th = u32::from(target_h.max(480));
+
+    let mut vdd_dev_name: Option<String> = None;
+    let mut attached = false;
+    let mut idx = 0u32;
+    loop {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplayDevicesW(PCWSTR::null(), idx, &mut dd, 0) }.as_bool() {
+            break;
+        }
+        let dname = utf16_z_to_string(&dd.DeviceName);
+        let dstr = utf16_z_to_string(&dd.DeviceString);
+        if !dname.is_empty() && looks_virtual(&dstr) {
+            let is_att = (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP.0) != 0;
+            if is_att || vdd_dev_name.is_none() {
+                vdd_dev_name = Some(dname);
+                attached = is_att;
+                if is_att {
+                    break;
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    let dev_name = vdd_dev_name?;
+    let w_dev = wide(&dev_name);
+
+    if attached {
+        let mut cur = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if unsafe {
+            EnumDisplaySettingsW(PCWSTR(w_dev.as_ptr()), ENUM_CURRENT_SETTINGS, &mut cur)
+        }
+        .as_bool()
+            && cur.dmPelsWidth == tw
+            && cur.dmPelsHeight == th
+        {
+            return pick_primary_and_virtual(Some(&dev_name)).1;
+        }
+    }
+
+    // Enumerate supported 32-bpp modes to choose exact `(tw, th)` or best <= target fit.
+    let mut exact_dm: Option<DEVMODEW> = None;
+    let mut fallback_dm: Option<(i64, DEVMODEW)> = None;
+    let mut mode_idx = 0u32;
+    loop {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(w_dev.as_ptr()),
+                ENUM_DISPLAY_SETTINGS_MODE(mode_idx),
+                &mut dm,
+            )
+        }
+        .as_bool()
+        {
+            break;
+        }
+        mode_idx += 1;
+        if dm.dmBitsPerPel != 32 {
+            continue;
+        }
+        let hz_pref = i64::from(dm.dmDisplayFrequency == 60);
+        if dm.dmPelsWidth == tw && dm.dmPelsHeight == th {
+            if exact_dm
+                .as_ref()
+                .is_none_or(|e| e.dmDisplayFrequency != 60 && dm.dmDisplayFrequency == 60)
+            {
+                exact_dm = Some(dm);
+            }
+            if dm.dmDisplayFrequency == 60 {
+                break;
+            }
+        } else if dm.dmPelsWidth <= tw && dm.dmPelsHeight <= th {
+            let score = i64::from(dm.dmPelsWidth) * i64::from(dm.dmPelsHeight) * 2 + hz_pref;
+            if fallback_dm.as_ref().is_none_or(|(bs, _)| score > *bs) {
+                fallback_dm = Some((score, dm));
+            }
+        }
+    }
+
+    let mut chosen = exact_dm
+        .or_else(|| fallback_dm.map(|(_, dm)| dm))
+        .unwrap_or_else(|| {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            unsafe {
+                let _ = EnumDisplaySettingsW(
+                    PCWSTR(w_dev.as_ptr()),
+                    ENUM_DISPLAY_SETTINGS_MODE(0),
+                    &mut dm,
+                );
+            }
+            dm
+        });
+
+    if chosen.dmPelsWidth == 0 || chosen.dmPelsHeight == 0 {
+        return pick_primary_and_virtual(Some(&dev_name)).1;
+    }
+
+    chosen.Anonymous1.Anonymous2.dmPosition = POINTL {
+        x: primary_rect.right,
+        y: primary_rect.top,
+    };
+    chosen.dmFields |=
+        DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+
+    let res = unsafe {
+        ChangeDisplaySettingsExW(
+            PCWSTR(w_dev.as_ptr()),
+            Some(&chosen),
+            None,
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            None,
+        )
+    };
+    if res == DISP_CHANGE_SUCCESSFUL {
+        unsafe {
+            let _ = ChangeDisplaySettingsExW(PCWSTR::null(), None, None, CDS_TYPE(0), None);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    pick_primary_and_virtual(Some(&dev_name))
+        .1
+        .or_else(|| pick_primary_and_virtual(None).1)
 }
 
 fn find_inf_recursive(dir: &Path) -> Option<PathBuf> {

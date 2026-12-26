@@ -27,6 +27,15 @@ pub const VIDEO_FLAG_KEYFRAME: u8 = 1 << 0;
 pub const VIDEO_FLAG_HAS_CURSOR: u8 = 1 << 1;
 pub const VIDEO_FLAG_REFINEMENT: u8 = 1 << 2;
 
+pub const RWIN_INPUT_MOVE: u8 = 1;
+pub const RWIN_INPUT_BTN_DOWN: u8 = 2;
+pub const RWIN_INPUT_BTN_UP: u8 = 3;
+pub const RWIN_INPUT_WHEEL: u8 = 4;
+pub const RWIN_INPUT_HWHEEL: u8 = 5;
+pub const RWIN_INPUT_KEY_DOWN: u8 = 6;
+pub const RWIN_INPUT_KEY_UP: u8 = 7;
+pub const RWIN_INPUT_FOCUS_LOST: u8 = 8;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtoError {
     BufferTooSmall,
@@ -545,6 +554,18 @@ pub enum ControlMsg {
         ts_us: u64,
     },
     RequestKeyframe,
+    RemoteWindowInput {
+        kind: u8,
+        x: i32,
+        y: i32,
+        param1: u16,
+        param2: u8,
+    },
+    RemoteWindowResize {
+        width: u16,
+        height: u16,
+    },
+    RemoteWindowClose,
 }
 
 struct BufWriter<'a>(&'a mut Vec<u8>);
@@ -791,6 +812,28 @@ impl ControlMsg {
             Self::RequestKeyframe => {
                 w.u8(16);
             }
+            Self::RemoteWindowInput {
+                kind,
+                x,
+                y,
+                param1,
+                param2,
+            } => {
+                w.u8(17);
+                w.u8(*kind);
+                w.u32(*x as u32);
+                w.u32(*y as u32);
+                w.u16(*param1);
+                w.u8(*param2);
+            }
+            Self::RemoteWindowResize { width, height } => {
+                w.u8(18);
+                w.u16(*width);
+                w.u16(*height);
+            }
+            Self::RemoteWindowClose => {
+                w.u8(19);
+            }
         }
         out
     }
@@ -874,6 +917,18 @@ impl ControlMsg {
             14 => Ok(Self::Ping { ts_us: r.u64()? }),
             15 => Ok(Self::Pong { ts_us: r.u64()? }),
             16 => Ok(Self::RequestKeyframe),
+            17 => Ok(Self::RemoteWindowInput {
+                kind: r.u8()?,
+                x: r.u32()? as i32,
+                y: r.u32()? as i32,
+                param1: r.u16()?,
+                param2: r.u8()?,
+            }),
+            18 => Ok(Self::RemoteWindowResize {
+                width: r.u16()?,
+                height: r.u16()?,
+            }),
+            19 => Ok(Self::RemoteWindowClose),
             _ => Err(ProtoError::InvalidVariant(tag)),
         }
     }
@@ -1003,6 +1058,18 @@ mod tests {
                 fps: 60,
                 prefer_codec: 1,
             },
+            ControlMsg::RemoteWindowInput {
+                kind: RWIN_INPUT_BTN_DOWN,
+                x: 245,
+                y: 118,
+                param1: 1,
+                param2: 0,
+            },
+            ControlMsg::RemoteWindowResize {
+                width: 1280,
+                height: 820,
+            },
+            ControlMsg::RemoteWindowClose,
         ];
         for msg in msgs {
             let bytes = msg.encode();

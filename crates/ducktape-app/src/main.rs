@@ -164,6 +164,47 @@ fn main() {
                 }
                 return;
             }
+            "--send-window" => {
+                attach_cli_console();
+                match send_ipc_command("TELEPORT") {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--return-window" => {
+                attach_cli_console();
+                match send_ipc_command("RETURN_WINDOW") {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
+            "--mode" => {
+                attach_cli_console();
+                let m = args.get(1).map(String::as_str).unwrap_or("seamless");
+                let cmd_arg = if m.eq_ignore_ascii_case("monitor")
+                    || m.eq_ignore_ascii_case("extended")
+                {
+                    "monitor"
+                } else {
+                    "seamless"
+                };
+                match send_ipc_command(&format!("SET_DISPLAY_MODE {cmd_arg}")) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("ERR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                return;
+            }
             "--server" | "--host" => {
                 let mut cfg = AppConfig::load_or_create();
                 cfg.role = "server".into();
@@ -195,7 +236,7 @@ fn main() {
             "--help" | "-h" => {
                 attach_cli_console();
                 println!(
-                    "DuckTape 0.2.0 — Software KVM & Virtual Second Display for Windows\n\
+                    "DuckTape 0.3.0 — Software KVM & App Window Projection for Windows\n\
                      Usage:\n\
                        ducktape.exe                    Start system tray daemon\n\
                        ducktape.exe --settings         Open Settings window\n\
@@ -206,6 +247,9 @@ fn main() {
                        ducktape.exe --peers            List saved and online peers\n\
                        ducktape.exe --connect <ID>     Connect to a specific paired peer\n\
                        ducktape.exe --disconnect       Disconnect current peer into standby\n\
+                       ducktape.exe --send-window      Send/return foreground window to client\n\
+                       ducktape.exe --return-window    Return hosted window back to PC\n\
+                       ducktape.exe --mode <window|monitor>  Set display projection mode\n\
                        ducktape.exe --quit             Shut down running daemon cleanly\n\
                        ducktape.exe --benchmark        Run local input, codec & GPU benchmarks\n\
                        ducktape.exe --install-vdd      Install Virtual Display Driver (Admin)\n\

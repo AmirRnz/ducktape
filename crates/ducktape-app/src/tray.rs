@@ -1,3 +1,4 @@
+use crate::config::DisplayMode;
 use crate::engine::SharedTelemetry;
 use crate::os_setup::{
     install_autostart_easy, install_vdd_easy, is_autostart_enabled, log_event, setup_firewall_easy,
@@ -40,6 +41,9 @@ const IDM_FIREWALL: usize = 1009;
 const IDM_RELEASE_INPUT: usize = 1010;
 const IDM_DISCONNECT: usize = 1011;
 const IDM_AUTO_CONNECT: usize = 1012;
+const IDM_MODE_SEAMLESS: usize = 1013;
+const IDM_MODE_MONITOR: usize = 1014;
+const IDM_RETURN_WINDOW: usize = 1015;
 const IDM_CONNECT_PEER_BASE: usize = 1200;
 const IDM_EXIT: usize = 1099;
 
@@ -226,6 +230,27 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
             }
             "TELEPORT" => {
                 ipc_state.teleport_flag.store(true, Ordering::Release);
+                "OK".into()
+            }
+            "RETURN_WINDOW" => {
+                ipc_state.return_window_flag.store(true, Ordering::Release);
+                "OK".into()
+            }
+            "SET_DISPLAY_MODE" => {
+                let mode = if arg.eq_ignore_ascii_case("monitor")
+                    || arg.eq_ignore_ascii_case("extended")
+                {
+                    DisplayMode::ExtendedMonitor
+                } else {
+                    DisplayMode::SeamlessWindow
+                };
+                {
+                    let mut cfg = ipc_state.config.lock().unwrap();
+                    cfg.display_mode = mode;
+                    let _ = cfg.save();
+                }
+                ipc_state.reload_flag.store(true, Ordering::Release);
+                log_event(&format!("Display mode set via IPC -> {mode:?}"));
                 "OK".into()
             }
             "TOGGLE_DISPLAY" => {
@@ -429,6 +454,23 @@ unsafe extern "system" fn tray_wnd_proc(
                         ctx.state.wake_discovery_flag.store(true, Ordering::Release);
                     }
                 }
+                IDM_MODE_SEAMLESS | IDM_MODE_MONITOR => {
+                    let mode = if id == IDM_MODE_SEAMLESS {
+                        DisplayMode::SeamlessWindow
+                    } else {
+                        DisplayMode::ExtendedMonitor
+                    };
+                    {
+                        let mut cfg = ctx.state.config.lock().unwrap();
+                        cfg.display_mode = mode;
+                        let _ = cfg.save();
+                    }
+                    ctx.state.reload_flag.store(true, Ordering::Release);
+                    log_event(&format!("Display mode selected -> {mode:?}"));
+                }
+                IDM_RETURN_WINDOW => {
+                    ctx.state.return_window_flag.store(true, Ordering::Release);
+                }
                 IDM_PAIR => {
                     let pin = generate_pairing_pin();
                     ctx.state.manual_disconnect.store(false, Ordering::Release);
@@ -614,13 +656,53 @@ fn show_context_menu(ctx: &mut TrayCtx) {
             menu,
             MF_STRING,
             IDM_TELEPORT,
-            PCWSTR(wide("Send Active Window to Client\tCtrl+Alt+Right").as_ptr()),
+            PCWSTR(wide("Send Active Window to Laptop\tCtrl+Alt+Right").as_ptr()),
         );
+        let hosted_title = ctx.state.hosted_window_title.lock().unwrap().clone();
+        if !hosted_title.is_empty() {
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_RETURN_WINDOW,
+                PCWSTR(wide(&format!("Return Window ({hosted_title}) to PC")).as_ptr()),
+            );
+        }
+        if let Ok(mode_sub) = CreatePopupMenu() {
+            let cur_mode = ctx.state.config.lock().unwrap().display_mode;
+            let sw_f = if cur_mode == DisplayMode::SeamlessWindow {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let ext_f = if cur_mode == DisplayMode::ExtendedMonitor {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(
+                mode_sub,
+                sw_f,
+                IDM_MODE_SEAMLESS,
+                PCWSTR(wide("Seamless Window (Move Apps)").as_ptr()),
+            );
+            let _ = AppendMenuW(
+                mode_sub,
+                ext_f,
+                IDM_MODE_MONITOR,
+                PCWSTR(wide("Extended Second Monitor").as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_POPUP,
+                mode_sub.0 as usize,
+                PCWSTR(wide("Display Mode").as_ptr()),
+            );
+        }
         let _ = AppendMenuW(
             menu,
             MF_STRING,
             IDM_TOGGLE_DISPLAY,
-            PCWSTR(wide("Toggle Extended Display\tCtrl+Alt+Space").as_ptr()),
+            PCWSTR(wide("Peek Native Display\tCtrl+Alt+Space").as_ptr()),
         );
         let gm_flags = if ctx.state.game_mode.load(Ordering::Relaxed) {
             MF_STRING | MF_CHECKED

@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{AppConfig, DisplayMode};
 use crate::os_setup::{
     install_autostart_easy, install_vdd_easy, is_autostart_enabled, send_ipc_command,
     setup_firewall_easy, uninstall_autostart_easy,
@@ -113,6 +113,8 @@ const BTN_RESIST: u32 = 17;
 const BTN_FIREWALL: u32 = 18;
 const BTN_INSTALL_VDD: u32 = 19;
 const BTN_SAVE: u32 = 20;
+const BTN_MODE_SEAMLESS: u32 = 21;
+const BTN_MODE_MONITOR: u32 = 22;
 const BTN_PEER_ACT_0: u32 = 30;
 const BTN_PEER_ACT_1: u32 = 31;
 const BTN_PEER_DEL_0: u32 = 40;
@@ -905,7 +907,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            &format!("v0.2.0  ·  Device ID {}", st.fingerprint),
+            &format!("v0.3.0  ·  Device ID {}", st.fingerprint),
             D2D_RECT_F {
                 left: 86.0,
                 top: 44.0,
@@ -1336,21 +1338,59 @@ fn render_ui(st: &mut SettingsUiState) {
         );
         rt.DrawLine(pt2(432.0, 402.0), pt2(432.0, 548.0), &b_border, 1.0, None);
 
-        // Left column: Video Codec
+        // Left column: Display Mode, Video Codec, Mouse Rate, Smart-Sleep, Relative Mouse
+        draw_text(
+            &rt,
+            &st.font_body,
+            "Display Mode",
+            D2D_RECT_F {
+                left: 36.0,
+                top: 398.0,
+                right: 175.0,
+                bottom: 424.0,
+            },
+            &b_sub,
+        );
+        rt.FillRoundedRectangle(&rrect(178.0, 398.0, 412.0, 424.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(178.0, 398.0, 412.0, 424.0, 6.0), &b_border, 1.0, None);
+        let modes = [
+            (BTN_MODE_SEAMLESS, "Window (App)", DisplayMode::SeamlessWindow, 180.0, 294.0),
+            (BTN_MODE_MONITOR, "2nd Monitor", DisplayMode::ExtendedMonitor, 296.0, 410.0),
+        ];
+        for (mid, lbl, md, x0, x1) in modes {
+            let r = D2D_RECT_F {
+                left: x0,
+                top: 400.0,
+                right: x1,
+                bottom: 422.0,
+            };
+            let hov = push_hit(&mut st.hits, mid, r);
+            if st.cfg.display_mode == md {
+                rt.FillRoundedRectangle(&rrect(x0, 400.0, x1, 422.0, 4.0), &b_gold_soft);
+                rt.DrawRoundedRectangle(&rrect(x0, 400.0, x1, 422.0, 4.0), &b_gold, 1.0, None);
+                draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
+            } else {
+                if hov {
+                    rt.FillRoundedRectangle(&rrect(x0, 400.0, x1, 422.0, 4.0), &b_btn_hover);
+                }
+                draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
+            }
+        }
+
         draw_text(
             &rt,
             &st.font_body,
             "Video Codec",
             D2D_RECT_F {
                 left: 36.0,
-                top: 404.0,
+                top: 430.0,
                 right: 175.0,
-                bottom: 432.0,
+                bottom: 456.0,
             },
             &b_sub,
         );
-        rt.FillRoundedRectangle(&rrect(178.0, 404.0, 412.0, 432.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(178.0, 404.0, 412.0, 432.0, 6.0), &b_border, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(178.0, 430.0, 412.0, 456.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(178.0, 430.0, 412.0, 456.0, 6.0), &b_border, 1.0, None);
         let codecs = [
             (BTN_CODEC_AUTO, "Auto", CodecPreference::AutoHybrid, 180.0, 256.0),
             (BTN_CODEC_TILE, "Lossless", CodecPreference::DuckTileOnly, 257.0, 333.0),
@@ -1359,18 +1399,18 @@ fn render_ui(st: &mut SettingsUiState) {
         for (cid, lbl, pref, x0, x1) in codecs {
             let r = D2D_RECT_F {
                 left: x0,
-                top: 406.0,
+                top: 432.0,
                 right: x1,
-                bottom: 430.0,
+                bottom: 454.0,
             };
             let hov = push_hit(&mut st.hits, cid, r);
             if st.cfg.codec_mode == pref {
-                rt.FillRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_gold_soft);
-                rt.DrawRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_gold, 1.0, None);
+                rt.FillRoundedRectangle(&rrect(x0, 432.0, x1, 454.0, 4.0), &b_gold_soft);
+                rt.DrawRoundedRectangle(&rrect(x0, 432.0, x1, 454.0, 4.0), &b_gold, 1.0, None);
                 draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
             } else {
                 if hov {
-                    rt.FillRoundedRectangle(&rrect(x0, 406.0, x1, 430.0, 4.0), &b_btn_hover);
+                    rt.FillRoundedRectangle(&rrect(x0, 432.0, x1, 454.0, 4.0), &b_btn_hover);
                 }
                 draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
             }
@@ -1383,14 +1423,14 @@ fn render_ui(st: &mut SettingsUiState) {
             "Mouse Rate",
             D2D_RECT_F {
                 left: 36.0,
-                top: 440.0,
+                top: 462.0,
                 right: 175.0,
-                bottom: 468.0,
+                bottom: 488.0,
             },
             &b_sub,
         );
-        rt.FillRoundedRectangle(&rrect(178.0, 440.0, 412.0, 468.0, 6.0), &b_inset);
-        rt.DrawRoundedRectangle(&rrect(178.0, 440.0, 412.0, 468.0, 6.0), &b_border, 1.0, None);
+        rt.FillRoundedRectangle(&rrect(178.0, 462.0, 412.0, 488.0, 6.0), &b_inset);
+        rt.DrawRoundedRectangle(&rrect(178.0, 462.0, 412.0, 488.0, 6.0), &b_border, 1.0, None);
         let rates = [
             (BTN_RATE_125, "125 Hz", 125u32, 180.0, 256.0),
             (BTN_RATE_250, "250 Hz", 250u32, 257.0, 333.0),
@@ -1399,18 +1439,18 @@ fn render_ui(st: &mut SettingsUiState) {
         for (rid, lbl, hz, x0, x1) in rates {
             let r = D2D_RECT_F {
                 left: x0,
-                top: 442.0,
+                top: 464.0,
                 right: x1,
-                bottom: 466.0,
+                bottom: 486.0,
             };
             let hov = push_hit(&mut st.hits, rid, r);
             if st.cfg.input_rate_hz == hz {
-                rt.FillRoundedRectangle(&rrect(x0, 442.0, x1, 466.0, 4.0), &b_gold_soft);
-                rt.DrawRoundedRectangle(&rrect(x0, 442.0, x1, 466.0, 4.0), &b_gold, 1.0, None);
+                rt.FillRoundedRectangle(&rrect(x0, 464.0, x1, 486.0, 4.0), &b_gold_soft);
+                rt.DrawRoundedRectangle(&rrect(x0, 464.0, x1, 486.0, 4.0), &b_gold, 1.0, None);
                 draw_text(&rt, &st.font_btn, lbl, r, &b_gold);
             } else {
                 if hov {
-                    rt.FillRoundedRectangle(&rrect(x0, 442.0, x1, 466.0, 4.0), &b_btn_hover);
+                    rt.FillRoundedRectangle(&rrect(x0, 464.0, x1, 486.0, 4.0), &b_btn_hover);
                 }
                 draw_text(&rt, &st.font_btn, lbl, r, &b_sub);
             }
@@ -1422,17 +1462,17 @@ fn render_ui(st: &mut SettingsUiState) {
             "Smart-Sleep Display (0% idle load)",
             D2D_RECT_F {
                 left: 36.0,
-                top: 478.0,
+                top: 494.0,
                 right: 350.0,
-                bottom: 504.0,
+                bottom: 518.0,
             },
             &b_sub,
         );
         let sw_sleep = D2D_RECT_F {
             left: 366.0,
-            top: 479.0,
+            top: 495.0,
             right: 412.0,
-            bottom: 503.0,
+            bottom: 517.0,
         };
         let hov_sleep = push_hit(&mut st.hits, BTN_SMART_SLEEP, sw_sleep);
         draw_switch(&rt, sw_sleep, st.cfg.smart_sleep_vdd, hov_sleep, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
@@ -1443,17 +1483,17 @@ fn render_ui(st: &mut SettingsUiState) {
             "Relative Mouse (Games)",
             D2D_RECT_F {
                 left: 36.0,
-                top: 514.0,
+                top: 524.0,
                 right: 350.0,
-                bottom: 540.0,
+                bottom: 548.0,
             },
             &b_sub,
         );
         let sw_game = D2D_RECT_F {
             left: 366.0,
-            top: 515.0,
+            top: 525.0,
             right: 412.0,
-            bottom: 539.0,
+            bottom: 547.0,
         };
         let hov_game = push_hit(&mut st.hits, BTN_GAME_MODE, sw_game);
         draw_switch(&rt, sw_game, st.cfg.game_mode_rel, hov_game, &b_gold, &b_gold_hover, &b_inset, &b_border_hi, &b_dark_txt, &b_sub);
@@ -1852,6 +1892,14 @@ fn process_click(
             let idx = (hit - BTN_PEER_DEL_0) as usize;
             let p = st.peers.get(idx)?;
             Some(SideEffect::ForgetPeer(p.id.clone()))
+        }
+        BTN_MODE_SEAMLESS => {
+            st.cfg.display_mode = DisplayMode::SeamlessWindow;
+            None
+        }
+        BTN_MODE_MONITOR => {
+            st.cfg.display_mode = DisplayMode::ExtendedMonitor;
+            None
         }
         BTN_CODEC_AUTO => {
             st.cfg.codec_mode = CodecPreference::AutoHybrid;

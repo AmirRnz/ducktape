@@ -5,14 +5,17 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::core::BOOL;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_CLOAKED, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
-    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GWL_EXSTYLE, GWL_STYLE, IsIconic, IsWindowVisible, MSG, PeekMessageW,
-    PM_REMOVE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOOLWINDOW,
+    GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, GWL_EXSTYLE, GWL_STYLE,
+    IsIconic, IsWindow, IsWindowVisible, MSG, PeekMessageW, PM_REMOVE, SetForegroundWindow,
+    SetWindowPlacement, SetWindowPos, ShowWindow, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOZORDER, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD,
+    WS_EX_TOOLWINDOW,
 };
 
 #[derive(Clone, Debug)]
@@ -151,13 +154,148 @@ pub fn find_foreground_app_window() -> Option<(isize, String, RECT)> {
         if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return None;
         }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == GetCurrentProcessId() {
+            return None;
+        }
         let cls = get_class_name(hwnd);
         if is_ignored_shell_class(&cls) {
             return None;
         }
         let title = get_window_text(hwnd);
-        let bounds = get_window_bounds(hwnd)?;
-        Some((hwnd.0 as isize, title, bounds))
+        let mut raw_rect = RECT::default();
+        if GetWindowRect(hwnd, &mut raw_rect).is_err() {
+            raw_rect = get_window_bounds(hwnd)?;
+        }
+        Some((hwnd.0 as isize, title, raw_rect))
+    }
+}
+
+pub fn is_valid_app_window(hwnd_raw: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+pub fn get_window_bounds_raw(hwnd_raw: isize) -> Option<RECT> {
+    get_window_bounds(HWND(hwnd_raw as *mut c_void))
+}
+
+pub fn bring_window_to_foreground(hwnd_raw: isize) {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() && GetForegroundWindow() != hwnd {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn restore_window_to_rect(hwnd_raw: isize, rect: RECT) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let w = (rect.right - rect.left).max(200);
+        let h = (rect.bottom - rect.top).max(150);
+        SetWindowPos(hwnd, None, rect.left, rect.top, w, h, SWP_NOZORDER).is_ok()
+    }
+}
+
+/// Update `rcNormalPosition` (and position if visible/unminimized) without un-minimizing a window.
+pub fn restore_hidden_or_minimized_placement(hwnd_raw: isize, rect: RECT) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            wp.rcNormalPosition = rect;
+            let _ = SetWindowPlacement(hwnd, &wp);
+        }
+        if !IsIconic(hwnd).as_bool() {
+            let w = (rect.right - rect.left).max(200);
+            let h = (rect.bottom - rect.top).max(150);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        true
+    }
+}
+
+pub fn resize_window_to_size(
+    hwnd_raw: isize,
+    width: i32,
+    height: i32,
+    clamp_rect: Option<RECT>,
+) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return false;
+        }
+        let (max_w, max_h) = match clamp_rect {
+            Some(vr) => ((vr.right - vr.left).max(320), (vr.bottom - vr.top).max(240)),
+            None => (3840, 2160),
+        };
+        let w = width.clamp(240, max_w);
+        let h = height.clamp(180, max_h);
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            w,
+            h,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .is_ok()
+    }
+}
+
+pub fn stage_window_on_virtual(hwnd_raw: isize, vdd_rect: RECT) -> Option<RECT> {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let mut cur = RECT::default();
+        if GetWindowRect(hwnd, &mut cur).is_err() {
+            cur = get_window_bounds(hwnd)?;
+        }
+        let vw = (vdd_rect.right - vdd_rect.left).max(320);
+        let vh = (vdd_rect.bottom - vdd_rect.top).max(240);
+        let w = (cur.right - cur.left).clamp(320, (vw - 24).max(320));
+        let h = (cur.bottom - cur.top).clamp(240, (vh - 24).max(240));
+        let x = vdd_rect.left + 12;
+        let y = vdd_rect.top + 12;
+        if SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE).is_ok() {
+            get_window_bounds(hwnd).or(Some(RECT {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            }))
+        } else {
+            None
+        }
     }
 }
 
@@ -189,7 +327,7 @@ struct HookFlags {
 }
 
 pub struct SmartSleepWatcher {
-    virtual_rect: RECT,
+    virtual_rect: Option<RECT>,
     last_awake: bool,
     last_title: String,
     empty_since: Option<Instant>,
@@ -200,7 +338,7 @@ pub struct SmartSleepWatcher {
 unsafe impl Send for SmartSleepWatcher {}
 
 impl SmartSleepWatcher {
-    pub fn new(virtual_rect: RECT) -> Self {
+    pub fn new(virtual_rect: Option<RECT>) -> Self {
         let flags = Arc::new(HookFlags {
             dirty: AtomicBool::new(true),
             dragging: AtomicBool::new(false),
@@ -275,7 +413,7 @@ impl SmartSleepWatcher {
     }
 
     pub fn set_virtual_rect(&mut self, rect: RECT) {
-        self.virtual_rect = rect;
+        self.virtual_rect = Some(rect);
         self.flags.dirty.store(true, Ordering::Release);
     }
 
@@ -287,22 +425,27 @@ impl SmartSleepWatcher {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {}
         }
 
-        if self.flags.dirty.swap(false, Ordering::AcqRel) {
-            if let Some(title) = find_windows_in_rect(self.virtual_rect) {
-                self.last_awake = true;
-                self.last_title = title;
-                self.empty_since = None;
-            } else if self.last_awake {
-                let since = self.empty_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(400) {
-                    self.last_awake = false;
-                    self.last_title.clear();
+        if let Some(vr) = self.virtual_rect {
+            if self.flags.dirty.swap(false, Ordering::AcqRel) {
+                if let Some(title) = find_windows_in_rect(vr) {
+                    self.last_awake = true;
+                    self.last_title = title;
                     self.empty_since = None;
-                } else {
-                    // Re-check after debounce expires
-                    self.flags.dirty.store(true, Ordering::Release);
+                } else if self.last_awake {
+                    let since = self.empty_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(400) {
+                        self.last_awake = false;
+                        self.last_title.clear();
+                        self.empty_since = None;
+                    } else {
+                        // Re-check after debounce expires
+                        self.flags.dirty.store(true, Ordering::Release);
+                    }
                 }
             }
+        } else {
+            self.last_awake = false;
+            self.last_title.clear();
         }
 
         VirtualWindowPresence {
