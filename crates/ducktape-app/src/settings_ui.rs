@@ -904,7 +904,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            &format!("v0.4.0  ·  Device ID {}", st.fingerprint),
+            &format!("v0.4.1  ·  Device ID {}", st.fingerprint),
             D2D_RECT_F {
                 left: 86.0,
                 top: 44.0,

@@ -27,6 +27,7 @@ use windows::Win32::Graphics::Gdi::{
     ScreenToClient, SetStretchBltMode, StretchDIBits,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
     SetThreadDpiAwarenessContext,
@@ -36,11 +37,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_PAUSE, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    HWND_NOTOPMOST, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
-    SPI_GETWORKAREA, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetCursor, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KEYUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow, SwitchToThisWindow, SystemParametersInfoW,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_KEYDOWN, WM_KEYUP,
     WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WS_EX_APPWINDOW,
@@ -346,12 +350,50 @@ impl ProjectionViewer {
         }
 
         let currently_visible = unsafe { IsWindowVisible(self.hwnd).as_bool() };
-        if show == currently_visible {
+        if !show && !currently_visible {
             return;
         }
         unsafe {
             if show {
+                let cur_tid = GetCurrentThreadId();
+                let fg = GetForegroundWindow();
+                let fg_tid = if fg.0.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(fg, None)
+                };
+                let attached = fg_tid != 0
+                    && fg_tid != cur_tid
+                    && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+
                 let _ = ShowWindow(self.hwnd, SW_SHOW);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = BringWindowToTop(self.hwnd);
+                let _ = SetForegroundWindow(self.hwnd);
+                if GetForegroundWindow() != self.hwnd {
+                    SwitchToThisWindow(self.hwnd, true);
+                }
+
+                if attached {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
             } else {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 self.last_content_w = 0;

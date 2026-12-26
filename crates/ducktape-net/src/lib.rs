@@ -104,4 +104,43 @@ mod tests {
         assert_eq!(frame.payload, payload);
         assert!(frame.fec_recovered >= 3);
     }
+
+    #[test]
+    fn keepalive_ack_does_not_poison_srtt() {
+        let (mut tx_cipher, mut rx_cipher) = make_ciphers();
+        let mut sender = InputSenderEngine::new(InputSenderConfig::default());
+        let mut receiver = InputReceiverEngine::new();
+        let mut buf = [0u8; 512];
+        let mut cmds = Vec::new();
+
+        sender.push_event(CapturedInputEvent::SwitchActive {
+            active: true,
+            entry_x: 100,
+            entry_y: 200,
+        });
+        let n1 = sender
+            .build_packet_if_due(&mut tx_cipher, true, &mut buf)
+            .unwrap();
+        let ack1 = receiver
+            .process_packet(&mut rx_cipher, &buf[..n1], &mut cmds)
+            .expect("SwitchActive should produce immediate ACK");
+        assert_eq!(ack1.echo_seq, 1);
+
+        sender.handle_ack(ack1);
+        let srtt_after_real = sender.srtt_us();
+        assert!(srtt_after_real < 20_000, "unexpected initial srtt: {srtt_after_real}");
+
+        std::thread::sleep(std::time::Duration::from_millis(40));
+
+        let keepalive_ack = receiver
+            .ack_if_due()
+            .expect("active receiver should emit keepalive ACK after 35ms");
+        assert_eq!(keepalive_ack.echo_seq, 0);
+        sender.handle_ack(keepalive_ack);
+        assert_eq!(sender.srtt_us(), srtt_after_real);
+
+        // Replaying the same echo_seq after sitting idle must also be ignored
+        sender.handle_ack(ack1);
+        assert_eq!(sender.srtt_us(), srtt_after_real);
+    }
 }

@@ -13,7 +13,9 @@ use ducktape_net::discovery::{DiscoveryEngine, IpChangeNotifier};
 use ducktape_net::input_transport::{
     CapturedInputEvent, InjectCommand, InputSenderConfig, run_input_receiver, run_input_sender,
 };
-use ducktape_net::socket_opts::{opt_out_win11_timer_throttling, tune_tcp_stream};
+use ducktape_net::socket_opts::{
+    BoostThreadGuard, boost_process_priority, opt_out_win11_timer_throttling, tune_tcp_stream,
+};
 use ducktape_net::video_transport::{
     DecodedVideoFrame, VideoSender, run_video_receiver_with_drops,
 };
@@ -323,6 +325,7 @@ fn local_caps(cfg: &AppConfig, h264_hw: bool) -> LocalCaps {
 
 pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
     opt_out_win11_timer_throttling();
+    boost_process_priority();
     let gpu_caps = probe_gpu_capabilities();
     let ip_notifier = IpChangeNotifier::register();
     let ip_flag = ip_notifier.as_ref().map(|n| n.flag());
@@ -670,6 +673,7 @@ fn run_active_session(
 
     state.linked.store(true, Ordering::Release);
     state.force_disconnect_flag.store(false, Ordering::Release);
+    state.rtt_us.store(0, Ordering::Relaxed);
     *state.connected_peer_id.lock().unwrap() = Some(peer_hex.clone());
     *state.peer_name.lock().unwrap() = peer.hostname.clone();
     *state.peer_ip.lock().unwrap() = peer_ip.to_string();
@@ -832,17 +836,45 @@ fn run_active_session(
         // Client role
         if cfg.wifi_shield {
             _wifi_guard = WifiLatencyGuard::acquire();
+            if let Some(ref wg) = _wifi_guard {
+                log_event(&format!("Wi-Fi Latency Guard active: {}", wg.active_summary()));
+            } else {
+                log_event("Wi-Fi Latency Guard unavailable or no Wi-Fi interface active");
+            }
         }
         let (tx_inj, rx_inj) = std::sync::mpsc::channel::<Vec<InjectCommand>>();
         let inj_stop = Arc::clone(&session_stop);
         let inj_thread = std::thread::Builder::new()
             .name("ducktape-inject".into())
             .spawn(move || {
+                let _boost = BoostThreadGuard::new("Games", true);
                 let mut injector = InputInjector::new();
+                let mut coalesced = Vec::with_capacity(32);
                 while !inj_stop.load(Ordering::Acquire) {
                     match rx_inj.recv_timeout(Duration::from_millis(200)) {
-                        Ok(cmds) => {
-                            let _ = injector.execute_batch(&cmds);
+                        Ok(first) => {
+                            coalesced.clear();
+                            let mut push_coalesced = |cmd: InjectCommand| {
+                                if matches!(cmd, InjectCommand::MoveAbs { .. })
+                                    && matches!(
+                                        coalesced.last(),
+                                        Some(InjectCommand::MoveAbs { .. })
+                                    )
+                                {
+                                    *coalesced.last_mut().unwrap() = cmd;
+                                } else {
+                                    coalesced.push(cmd);
+                                }
+                            };
+                            for cmd in first {
+                                push_coalesced(cmd);
+                            }
+                            while let Ok(more) = rx_inj.try_recv() {
+                                for cmd in more {
+                                    push_coalesced(cmd);
+                                }
+                            }
+                            let _ = injector.execute_batch(&coalesced);
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(_) => break,
@@ -961,6 +993,20 @@ fn run_active_session(
                     end_reason = "control ping write error";
                     break;
                 }
+                if cfg.device_role() == DeviceRole::Server {
+                    let _ = send_encrypted(
+                        s,
+                        c,
+                        &ControlMsg::StatsFeedback {
+                            rtt_us: state.rtt_us.load(Ordering::Relaxed),
+                            loss_ppm: 0,
+                            fec_recovered: 0,
+                            decode_us: 0,
+                            fps: state.fps.load(Ordering::Relaxed) as u16,
+                            prefer_codec: 0,
+                        },
+                    );
+                }
             }
         }
 
@@ -976,7 +1022,7 @@ fn run_active_session(
                     }
                     ControlMsg::Pong { ts_us } => {
                         let rtt = now_us().saturating_sub(ts_us) as u32;
-                        if rtt < 2_000_000 {
+                        if state.rtt_us.load(Ordering::Relaxed) == 0 && rtt < 2_000_000 {
                             state.rtt_us.store(rtt, Ordering::Relaxed);
                         }
                     }
@@ -1017,7 +1063,9 @@ fn run_active_session(
                         if rtt_us > 0 {
                             state.rtt_us.store(rtt_us, Ordering::Relaxed);
                         }
-                        state.fps.store(u32::from(fps), Ordering::Relaxed);
+                        if cfg.device_role() == DeviceRole::Server {
+                            state.fps.store(u32::from(fps), Ordering::Relaxed);
+                        }
                     }
                     ControlMsg::RemoteWindowInput {
                         kind,
@@ -1179,10 +1227,13 @@ fn run_active_session(
     *state.shared_window_title.lock().unwrap() = String::new();
     state.linked.store(false, Ordering::Release);
     state.video_awake.store(false, Ordering::Release);
+    state.rtt_us.store(0, Ordering::Relaxed);
     state.fps.store(0, Ordering::Relaxed);
     *state.connected_peer_id.lock().unwrap() = None;
     *state.active_codec.lock().unwrap() = "Idle".into();
 }
+
+const MAX_SAFE_VIDEO_FRAME_BYTES: usize = 160 * 1126;
 
 #[derive(Clone, Debug)]
 struct SharedWindow {
@@ -1191,29 +1242,43 @@ struct SharedWindow {
     origin: (i32, i32),
 }
 
-fn encode_tile_smart(
+fn encode_window_update(
     enc: &mut DuckTileEncoder,
     bgra: &[u8],
     w: u16,
     dirty: &[TileRect],
     force_kf: bool,
-    motion_lite: bool,
+    allow_motion: bool,
 ) -> Option<(VideoCodec, u8, Vec<u8>)> {
-    let (mut codec, mut payload) =
-        enc.encode_frame(bgra, usize::from(w) * 4, &[], dirty, force_kf, motion_lite);
-    if force_kf && payload.len() > 200 * 1126 {
-        enc.invalidate();
-        let (mc, mp) = enc.encode_frame(bgra, usize::from(w) * 4, &[], dirty, true, true);
-        if !mp.is_empty() && mp.len() < payload.len() {
-            codec = mc;
-            payload = mp;
+    let stride = usize::from(w) * 4;
+    if force_kf || !enc.has_keyframe() {
+        let (codec, payload) =
+            enc.encode_keyframe_capped(bgra, stride, MAX_SAFE_VIDEO_FRAME_BYTES);
+        if payload.is_empty() {
+            return None;
         }
+        return Some((codec, VIDEO_FLAG_KEYFRAME, payload));
     }
-    if payload.is_empty() {
+    if allow_motion {
+        let (codec, payload) = enc.encode_frame(bgra, stride, &[], dirty, false, true);
+        if !payload.is_empty() && payload.len() <= MAX_SAFE_VIDEO_FRAME_BYTES {
+            return Some((codec, 0, payload));
+        }
+        let (kc, kp) = enc.encode_keyframe_capped(bgra, stride, MAX_SAFE_VIDEO_FRAME_BYTES);
+        if !kp.is_empty() {
+            return Some((kc, VIDEO_FLAG_KEYFRAME, kp));
+        }
         return None;
     }
-    let flags = if force_kf { VIDEO_FLAG_KEYFRAME } else { 0 };
-    Some((codec, flags, payload))
+    let (codec, payload) = enc.encode_frame(bgra, stride, &[], dirty, false, false);
+    if !payload.is_empty() && payload.len() <= MAX_SAFE_VIDEO_FRAME_BYTES {
+        return Some((codec, 0, payload));
+    }
+    let (kc, kp) = enc.encode_keyframe_capped(bgra, stride, MAX_SAFE_VIDEO_FRAME_BYTES);
+    if !kp.is_empty() {
+        return Some((kc, VIDEO_FLAG_KEYFRAME, kp));
+    }
+    None
 }
 
 fn send_ctrl_msg(ctrl_tx: &Mutex<(TcpStream, SessionCipher)>, msg: &ControlMsg) {
@@ -1243,7 +1308,8 @@ fn run_host_video_loop(
     let mut last_dims: (u16, u16) = (0, 0);
     let mut was_awake = false;
     let mut pending_kf = false;
-    let mut refinement_at: Option<Instant> = None;
+    let mut refine_band: Option<(u8, Instant)> = None;
+    let mut shared_started_at = Instant::now() - Duration::from_secs(1);
     let mut fps_count = 0u32;
     let mut fps_timer = Instant::now();
 
@@ -1255,7 +1321,7 @@ fn run_host_video_loop(
                         prev_buf: &mut Vec<u8>,
                         awake_flag: &mut bool,
                         dims: &mut (u16, u16),
-                        ref_at: &mut Option<Instant>,
+                        ref_band: &mut Option<(u8, Instant)>,
                         reason: Option<&str>| {
         if let Some(s) = win_arc.lock().unwrap().take()
             && let Some(why) = reason
@@ -1267,7 +1333,7 @@ fn run_host_video_loop(
         *enc = None;
         prev_buf.clear();
         *dims = (0, 0);
-        *ref_at = None;
+        *ref_band = None;
         if *awake_flag {
             *awake_flag = false;
             win_state.video_awake.store(false, Ordering::Release);
@@ -1296,7 +1362,7 @@ fn run_host_video_loop(
                 &mut last_bgra,
                 &mut was_awake,
                 &mut last_dims,
-                &mut refinement_at,
+                &mut refine_band,
                 Some("Stopped sharing window"),
             );
             continue;
@@ -1320,18 +1386,20 @@ fn run_host_video_loop(
         if let Some((hwnd, raw_title, toggle_if_same)) = requested {
             let cur_hwnd = shared_window.lock().unwrap().as_ref().map(|s| s.hwnd);
             if toggle_if_same && cur_hwnd == Some(hwnd) {
-                stop_sharing(
-                    &shared_window,
-                    &state,
-                    &ctrl_tx,
-                    &mut capturer,
-                    &mut tile_enc,
-                    &mut last_bgra,
-                    &mut was_awake,
-                    &mut last_dims,
-                    &mut refinement_at,
-                    Some("Stopped sharing window"),
-                );
+                if shared_started_at.elapsed() >= Duration::from_millis(350) {
+                    stop_sharing(
+                        &shared_window,
+                        &state,
+                        &ctrl_tx,
+                        &mut capturer,
+                        &mut tile_enc,
+                        &mut last_bgra,
+                        &mut was_awake,
+                        &mut last_dims,
+                        &mut refine_band,
+                        Some("Stopped sharing window"),
+                    );
+                }
                 continue;
             }
 
@@ -1362,7 +1430,8 @@ fn run_host_video_loop(
                     last_bgra.clear();
                     last_dims = (init_w, init_h);
                     pending_kf = true;
-                    refinement_at = None;
+                    refine_band = None;
+                    shared_started_at = Instant::now();
                     was_awake = true;
                     state.video_awake.store(true, Ordering::Release);
                     send_ctrl_msg(
@@ -1409,7 +1478,7 @@ fn run_host_video_loop(
                 &mut last_bgra,
                 &mut was_awake,
                 &mut last_dims,
-                &mut refinement_at,
+                &mut refine_band,
                 Some("Shared window closed on PC"),
             );
             continue;
@@ -1467,7 +1536,7 @@ fn run_host_video_loop(
                         && full_px > 0
                         && (dirty_px * 100) / full_px > 40;
                     if let Some((codec, flags, payload)) =
-                        encode_tile_smart(enc, &frame.bgra, cw, &dirty, force, use_motion)
+                        encode_window_update(enc, &frame.bgra, cw, &dirty, force, use_motion)
                     {
                         win_gen = win_gen.wrapping_add(1);
                         let _ = sender.send_frame(
@@ -1489,8 +1558,8 @@ fn run_host_video_loop(
                         fps_count += 1;
                         pending_kf = false;
                         last_bgra = frame.bgra;
-                        refinement_at = if use_motion {
-                            Some(Instant::now() + Duration::from_millis(150))
+                        refine_band = if codec == VideoCodec::DuckTileMotion {
+                            Some((0, Instant::now() + Duration::from_millis(150)))
                         } else {
                             None
                         };
@@ -1500,23 +1569,16 @@ fn run_host_video_loop(
                 }
             }
             Ok(WindowCaptureTick::Unchanged) => {
-                let refine_due = refinement_at.is_some_and(|t| Instant::now() >= t);
                 let expected_bytes = usize::from(last_dims.0) * usize::from(last_dims.1) * 4;
-                if (pending_kf || refine_due)
+                if pending_kf
                     && last_dims.0 > 0
                     && last_bgra.len() >= expected_bytes
                     && let Some(enc) = tile_enc.as_mut()
                 {
                     let cw = last_dims.0;
                     let ch = last_dims.1;
-                    let full = [TileRect {
-                        x: 0,
-                        y: 0,
-                        w: cw,
-                        h: ch,
-                    }];
                     if let Some((codec, flags, payload)) =
-                        encode_tile_smart(enc, &last_bgra, cw, &full, pending_kf, false)
+                        encode_window_update(enc, &last_bgra, cw, &[], true, false)
                     {
                         win_gen = win_gen.wrapping_add(1);
                         let _ = sender.send_frame(
@@ -1530,11 +1592,63 @@ fn run_host_video_loop(
                             &payload,
                             cfg_snap.fec_percent,
                         );
-                        *state.active_codec.lock().unwrap() = "DuckTile 4:4:4".into();
+                        *state.active_codec.lock().unwrap() = match codec {
+                            VideoCodec::DuckTileLossless => "DuckTile 4:4:4".into(),
+                            VideoCodec::DuckTileMotion => "DuckTile Motion".into(),
+                            VideoCodec::H264AnnexB => "H.264".into(),
+                        };
                         fps_count += 1;
                         pending_kf = false;
-                        refinement_at = None;
+                        refine_band = if codec == VideoCodec::DuckTileMotion {
+                            Some((0, Instant::now() + Duration::from_millis(150)))
+                        } else {
+                            None
+                        };
                     }
+                } else if let Some((band, due)) = refine_band
+                    && Instant::now() >= due
+                    && last_dims.0 > 0
+                    && last_bgra.len() >= expected_bytes
+                    && let Some(enc) = tile_enc.as_mut()
+                {
+                    let cw = last_dims.0;
+                    let ch = last_dims.1;
+                    const STRIPS: u32 = 8;
+                    let y0 = ((u32::from(ch) * u32::from(band)) / STRIPS) as u16;
+                    let y1 = ((u32::from(ch) * u32::from(band + 1)) / STRIPS)
+                        .min(u32::from(ch)) as u16;
+                    let bh = y1.saturating_sub(y0);
+                    if bh > 0 {
+                        let strip = TileRect {
+                            x: 0,
+                            y: y0,
+                            w: cw,
+                            h: bh,
+                        };
+                        let payload =
+                            enc.encode_lossless_strip(&last_bgra, usize::from(cw) * 4, strip);
+                        if !payload.is_empty() && payload.len() <= MAX_SAFE_VIDEO_FRAME_BYTES {
+                            win_gen = win_gen.wrapping_add(1);
+                            let _ = sender.send_frame(
+                                win_gen,
+                                VideoCodec::DuckTileLossless,
+                                0,
+                                cw,
+                                ch,
+                                0,
+                                0,
+                                &payload,
+                                cfg_snap.fec_percent,
+                            );
+                            *state.active_codec.lock().unwrap() = "DuckTile 4:4:4".into();
+                            fps_count += 1;
+                        }
+                    }
+                    refine_band = if (u32::from(band) + 1) < STRIPS {
+                        Some((band + 1, Instant::now() + Duration::from_millis(20)))
+                    } else {
+                        None
+                    };
                 } else {
                     std::thread::sleep(Duration::from_millis(8));
                 }

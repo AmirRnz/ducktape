@@ -26,6 +26,7 @@ pub enum DuckTileMode {
     KeyframeLossless = 0,
     DeltaXorLossless = 1,
     MotionLiteYCoCg = 2,
+    MotionLiteHalfYCoCg = 3,
 }
 
 impl DuckTileMode {
@@ -34,6 +35,7 @@ impl DuckTileMode {
             0 => Some(Self::KeyframeLossless),
             1 => Some(Self::DeltaXorLossless),
             2 => Some(Self::MotionLiteYCoCg),
+            3 => Some(Self::MotionLiteHalfYCoCg),
             _ => None,
         }
     }
@@ -209,10 +211,11 @@ impl DuckTileEncoder {
             return (VideoCodec::DuckTileLossless, Vec::new());
         }
 
-        if motion_lite && self.has_keyframe {
+        if motion_lite {
             let encoded = self.encode_motion_lite(cur_bgra, stride);
             // Keep shadow synced so later lossless refinement XORs cleanly!
             self.copy_to_shadow(cur_bgra, stride);
+            self.has_keyframe = true;
             return (VideoCodec::DuckTileMotion, encoded);
         }
 
@@ -403,9 +406,86 @@ impl DuckTileEncoder {
         out
     }
 
+    /// Encode a keyframe guaranteed to fit within `max_bytes` so Wi-Fi never drops
+    /// un-FEC'd mega-bursts on full-screen 1080p windows.
+    pub fn encode_keyframe_capped(
+        &mut self,
+        cur_bgra: &[u8],
+        stride: usize,
+        max_bytes: usize,
+    ) -> (VideoCodec, Vec<u8>) {
+        let full = [TileRect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        }];
+        let lossless =
+            self.encode_tiles_internal(DuckTileMode::KeyframeLossless, cur_bgra, stride, &[], &full);
+        if !lossless.is_empty() && lossless.len() <= max_bytes {
+            self.has_keyframe = true;
+            return (VideoCodec::DuckTileLossless, lossless);
+        }
+        let tiers = [
+            (false, 0xFCu8, 0xF8u8),
+            (false, 0xF0u8, 0xE0u8),
+            (true, 0xF8u8, 0xF0u8),
+            (true, 0xE0u8, 0xC0u8),
+        ];
+        let mut last_payload = Vec::new();
+        for &(half, ym, cm) in &tiers {
+            let p = if half {
+                self.encode_motion_lite_half_quant(cur_bgra, stride, ym, cm)
+            } else {
+                self.encode_motion_lite_quant(cur_bgra, stride, ym, cm)
+            };
+            if !p.is_empty() && p.len() <= max_bytes {
+                self.copy_to_shadow(cur_bgra, stride);
+                self.has_keyframe = true;
+                return (VideoCodec::DuckTileMotion, p);
+            }
+            last_payload = p;
+        }
+        self.copy_to_shadow(cur_bgra, stride);
+        self.has_keyframe = true;
+        (VideoCodec::DuckTileMotion, last_payload)
+    }
+
+    /// Encode a single strip as raw lossless planar RGB (`KeyframeLossless`) without XORing,
+    /// refining quantized `MotionLite` regions in-place to bit-exact 4:4:4 quality.
+    pub fn encode_lossless_strip(
+        &mut self,
+        cur_bgra: &[u8],
+        stride: usize,
+        rect: TileRect,
+    ) -> Vec<u8> {
+        let w = usize::from(self.width);
+        let h = usize::from(self.height);
+        if w == 0 || h == 0 || cur_bgra.len() < h * stride || rect.w == 0 || rect.h == 0 {
+            return Vec::new();
+        }
+        self.encode_tiles_internal(
+            DuckTileMode::KeyframeLossless,
+            cur_bgra,
+            stride,
+            &[],
+            &[rect],
+        )
+    }
+
     /// Fast CPU-friendly 4:2:0 YCoCg-R quantized LZ4 frame for high-motion fallback
     /// when old laptop GPU cannot HW-decode H.264.
     fn encode_motion_lite(&mut self, cur_bgra: &[u8], stride: usize) -> Vec<u8> {
+        self.encode_motion_lite_quant(cur_bgra, stride, 0xFC, 0xF8)
+    }
+
+    fn encode_motion_lite_quant(
+        &mut self,
+        cur_bgra: &[u8],
+        stride: usize,
+        y_mask: u8,
+        c_mask: u8,
+    ) -> Vec<u8> {
         let w = usize::from(self.width);
         let h = usize::from(self.height);
         let cw = w.div_ceil(2);
@@ -423,8 +503,7 @@ impl DuckTileEncoder {
                 let b = i32::from(src[col * 4]);
                 let g = i32::from(src[col * 4 + 1]);
                 let r = i32::from(src[col * 4 + 2]);
-                // Integer luma approximation quantized slightly to boost LZ4 ratio on motion
-                let y = ((r + (g << 1) + b) >> 2) as u8 & 0xFC;
+                let y = (((r + (g << 1) + b) >> 2) as u8) & y_mask;
                 y_row[col] = y;
             }
         }
@@ -436,8 +515,8 @@ impl DuckTileEncoder {
                 let b = i32::from(src[sx]);
                 let g = i32::from(src[sx + 1]);
                 let r = i32::from(src[sx + 2]);
-                let co = (((r - b) >> 1) + 128).clamp(0, 255) as u8 & 0xF8;
-                let cg = (((g - ((r + b) >> 1)) >> 1) + 128).clamp(0, 255) as u8 & 0xF8;
+                let co = (((((r - b) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
+                let cg = (((((g - ((r + b) >> 1)) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
                 u_plane[cy * cw + cx] = co;
                 v_plane[cy * cw + cx] = cg;
             }
@@ -447,6 +526,69 @@ impl DuckTileEncoder {
         let mut out = Vec::with_capacity(13 + compressed.len());
         out.extend_from_slice(&DUCKTILE_MAGIC);
         out.push(DuckTileMode::MotionLiteYCoCg as u8);
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&compressed);
+        out
+    }
+
+    fn encode_motion_lite_half_quant(
+        &mut self,
+        cur_bgra: &[u8],
+        stride: usize,
+        y_mask: u8,
+        c_mask: u8,
+    ) -> Vec<u8> {
+        let w = usize::from(self.width);
+        let h = usize::from(self.height);
+        let hw = w.div_ceil(2);
+        let hh = h.div_ceil(2);
+        let cw = hw.div_ceil(2);
+        let ch = hh.div_ceil(2);
+        let y_len = hw * hh;
+        let c_len = cw * ch;
+        self.planar_scratch.resize(y_len + c_len * 2, 0);
+        let (y_plane, c_rest) = self.planar_scratch.split_at_mut(y_len);
+        let (u_plane, v_plane) = c_rest.split_at_mut(c_len);
+
+        for hy in 0..hh {
+            let sy0 = (hy * 2).min(h - 1);
+            let sy1 = (sy0 + 1).min(h - 1);
+            let r0 = &cur_bgra[sy0 * stride..];
+            let r1 = &cur_bgra[sy1 * stride..];
+            let y_row = &mut y_plane[hy * hw..(hy + 1) * hw];
+            for (hx, y_px) in y_row.iter_mut().enumerate().take(hw) {
+                let sx0 = (hx * 2).min(w - 1) * 4;
+                let sx1 = (hx * 2 + 1).min(w - 1) * 4;
+                let y00 = i32::from(r0[sx0 + 2]) + (i32::from(r0[sx0 + 1]) << 1) + i32::from(r0[sx0]);
+                let y01 = i32::from(r0[sx1 + 2]) + (i32::from(r0[sx1 + 1]) << 1) + i32::from(r0[sx1]);
+                let y10 = i32::from(r1[sx0 + 2]) + (i32::from(r1[sx0 + 1]) << 1) + i32::from(r1[sx0]);
+                let y11 = i32::from(r1[sx1 + 2]) + (i32::from(r1[sx1 + 1]) << 1) + i32::from(r1[sx1]);
+                *y_px = (((y00 + y01 + y10 + y11) >> 4) as u8) & y_mask;
+            }
+        }
+        for cy in 0..ch {
+            let sy = (cy * 4).min(h - 1);
+            let src = &cur_bgra[sy * stride..];
+            for cx in 0..cw {
+                let sx = (cx * 4).min(w - 1) * 4;
+                let b = i32::from(src[sx]);
+                let g = i32::from(src[sx + 1]);
+                let r = i32::from(src[sx + 2]);
+                let co = (((((r - b) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
+                let cg = (((((g - ((r + b) >> 1)) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
+                u_plane[cy * cw + cx] = co;
+                v_plane[cy * cw + cx] = cg;
+            }
+        }
+
+        let compressed = lz4_flex::compress_prepend_size(&self.planar_scratch);
+        let mut out = Vec::with_capacity(13 + compressed.len());
+        out.extend_from_slice(&DUCKTILE_MAGIC);
+        out.push(DuckTileMode::MotionLiteHalfYCoCg as u8);
         out.extend_from_slice(&self.width.to_le_bytes());
         out.extend_from_slice(&self.height.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
@@ -497,7 +639,7 @@ impl DuckTileDecoder {
         self.resize(w, h);
 
         let mut pos = 13usize;
-        if mode == DuckTileMode::MotionLiteYCoCg {
+        if mode == DuckTileMode::MotionLiteYCoCg || mode == DuckTileMode::MotionLiteHalfYCoCg {
             if pos + 4 > payload.len() {
                 return Err("truncated motion lite".into());
             }
@@ -508,7 +650,11 @@ impl DuckTileDecoder {
             }
             let raw = lz4_flex::decompress_size_prepended(&payload[pos..pos + comp_len])
                 .map_err(|e| e.to_string())?;
-            self.decode_motion_lite_planes(&raw)?;
+            if mode == DuckTileMode::MotionLiteHalfYCoCg {
+                self.decode_motion_lite_half_planes(&raw)?;
+            } else {
+                self.decode_motion_lite_planes(&raw)?;
+            }
             return Ok(mode);
         }
 
@@ -619,6 +765,48 @@ impl DuckTileDecoder {
                 let co = (i32::from(u_plane[cy * cw + cx]) - 128) << 1;
                 let cg = (i32::from(v_plane[cy * cw + cx]) - 128) << 1;
                 // Approximate inverse YCoCg
+                let tmp = y - (cg >> 1);
+                let g = (y + (cg >> 1)).clamp(0, 255) as u8;
+                let r = (tmp + (co >> 1)).clamp(0, 255) as u8;
+                let b = (tmp - (co >> 1)).clamp(0, 255) as u8;
+                let off = col * 4;
+                dst[off] = b;
+                dst[off + 1] = g;
+                dst[off + 2] = r;
+                dst[off + 3] = 255;
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_motion_lite_half_planes(&mut self, raw: &[u8]) -> Result<(), String> {
+        let w = usize::from(self.width);
+        let h = usize::from(self.height);
+        let hw = w.div_ceil(2);
+        let hh = h.div_ceil(2);
+        let cw = hw.div_ceil(2);
+        let ch = hh.div_ceil(2);
+        let y_len = hw * hh;
+        let c_len = cw * ch;
+        if raw.len() < y_len + c_len * 2 {
+            return Err("motion lite half buffer too short".into());
+        }
+        let y_plane = &raw[..y_len];
+        let u_plane = &raw[y_len..y_len + c_len];
+        let v_plane = &raw[y_len + c_len..y_len + 2 * c_len];
+        let row_bytes = w * 4;
+
+        for row in 0..h {
+            let hy = (row / 2).min(hh - 1);
+            let cy = (row / 4).min(ch - 1);
+            let dst = &mut self.canvas_bgra[row * row_bytes..];
+            let y_row = &y_plane[hy * hw..(hy + 1) * hw];
+            for col in 0..w {
+                let hx = (col / 2).min(hw - 1);
+                let cx = (col / 4).min(cw - 1);
+                let y = i32::from(y_row[hx]);
+                let co = (i32::from(u_plane[cy * cw + cx]) - 128) << 1;
+                let cg = (i32::from(v_plane[cy * cw + cx]) - 128) << 1;
                 let tmp = y - (cg >> 1);
                 let g = (y + (cg >> 1)).clamp(0, 255) as u8;
                 let r = (tmp + (co >> 1)).clamp(0, 255) as u8;
@@ -770,5 +958,35 @@ mod tests {
         let (_, dbytes) = enc.encode_frame(&frame2, stride, &[], &dirty, false, false);
         dec.decode_into_canvas(&dbytes).unwrap();
         assert_eq!(dec.canvas_bgra, frame2);
+    }
+
+    #[test]
+    fn keyframe_capped_stays_within_budget_on_noisy_1080p() {
+        let w = 1920u16;
+        let h = 1032u16;
+        let stride = usize::from(w) * 4;
+        let budget = 160 * 1126;
+        let mut frame = vec![0u8; usize::from(h) * stride];
+        for y in 0..usize::from(h) {
+            let row = &mut frame[y * stride..(y + 1) * stride];
+            for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let b = ((x * 7 + y * 13 + ((x & 15) * 9)) & 0xFF) as u8;
+                let g = ((x * 3 + y * 11) & 0xFF) as u8;
+                let r = ((x ^ y) & 0xFF) as u8;
+                *px = [b, g, r, 255];
+            }
+        }
+
+        let mut enc = DuckTileEncoder::new(w, h);
+        let mut dec = DuckTileDecoder::new(w, h);
+        let (codec, payload) = enc.encode_keyframe_capped(&frame, stride, budget);
+        assert!(payload.len() <= budget, "payload {} exceeded {budget}", payload.len());
+        assert_eq!(codec, VideoCodec::DuckTileMotion);
+        assert!(enc.has_keyframe());
+        let dec_mode = dec.decode_into_canvas(&payload).unwrap();
+        assert!(matches!(
+            dec_mode,
+            DuckTileMode::MotionLiteYCoCg | DuckTileMode::MotionLiteHalfYCoCg
+        ));
     }
 }

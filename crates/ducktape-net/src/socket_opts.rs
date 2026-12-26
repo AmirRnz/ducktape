@@ -13,11 +13,11 @@ use windows::Win32::Networking::WinSock::{
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW,
-    GetCurrentProcess, GetCurrentThread, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-    ProcessPowerThrottling, SetProcessInformation, SetThreadPriority, SetWaitableTimerEx,
-    THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_TIME_CRITICAL, TIMER_ALL_ACCESS,
-    WaitForSingleObject,
+    GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS, INFINITE,
+    PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+    PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetPriorityClass,
+    SetProcessInformation, SetThreadPriority, SetWaitableTimerEx, THREAD_PRIORITY_HIGHEST,
+    THREAD_PRIORITY_TIME_CRITICAL, TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::core::PCWSTR;
 
@@ -90,6 +90,13 @@ pub fn opt_out_win11_timer_throttling() {
             (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(),
             std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
         );
+    }
+}
+
+/// Raise DuckTape process priority so background AV/OS tasks do not preempt real-time input.
+pub fn boost_process_priority() {
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     }
 }
 

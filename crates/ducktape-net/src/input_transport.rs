@@ -80,6 +80,7 @@ pub struct InputSenderEngine {
     unacked: VecDeque<PendingDiscrete>,
     srtt_us: u32,
     last_packet_sent: Instant,
+    last_motion_sent: Instant,
     sent_times: VecDeque<(u32, Instant)>,
 }
 
@@ -103,6 +104,7 @@ impl InputSenderEngine {
             unacked: VecDeque::with_capacity(16),
             srtt_us: 2000,
             last_packet_sent: now,
+            last_motion_sent: now - Duration::from_secs(1),
             sent_times: VecDeque::with_capacity(32),
         }
     }
@@ -297,20 +299,30 @@ impl InputSenderEngine {
                 break;
             }
         }
-        if let Some((_, sent_at)) = self.sent_times.iter().find(|(s, _)| *s == ack.echo_seq) {
-            let sample = sent_at.elapsed().as_micros() as u32;
-            self.srtt_us = ((self.srtt_us as u64 * 7 + sample as u64) / 8) as u32;
+        if ack.echo_seq != 0
+            && let Some(pos) = self.sent_times.iter().position(|(s, _)| *s == ack.echo_seq)
+        {
+            let sent_at = self.sent_times[pos].1;
+            self.sent_times.drain(..=pos);
+            let sample = sent_at.elapsed().as_micros().min(500_000) as u32;
+            self.srtt_us = if sample < self.srtt_us {
+                ((self.srtt_us as u64 * 3 + sample as u64) / 4) as u32
+            } else {
+                ((self.srtt_us as u64 * 7 + sample as u64) / 8) as u32
+            };
         }
     }
 
     pub fn tick_interval_us(&self) -> u64 {
-        // Adaptive Wi-Fi pacing: downshift to 125Hz when jitter/SRTT > 15ms
-        let eff_hz = if self.srtt_us > 15_000 {
-            self.cfg.rate_hz.min(125)
+        // Adaptive Wi-Fi pacing: absorb minor Wi-Fi jitter without throttling 250-500Hz motion.
+        let eff_hz = if self.srtt_us > 35_000 {
+            self.cfg.rate_hz.min(166)
+        } else if self.srtt_us > 15_000 {
+            self.cfg.rate_hz.min(250)
         } else {
-            self.cfg.rate_hz
+            self.cfg.rate_hz.min(500)
         };
-        (1_000_000u64 / u64::from(eff_hz.max(60))).max(1000)
+        (1_000_000u64 / u64::from(eff_hz.max(60))).max(2000)
     }
 
     /// Build next encrypted UDP datagram if motion pending, unacked ARQ due, force=true, or heartbeat due.
@@ -322,15 +334,22 @@ impl InputSenderEngine {
     ) -> Option<usize> {
         let now = Instant::now();
         let has_motion = self.pending_dx != 0 || self.pending_dy != 0;
-        let arq_due_ms = ((self.srtt_us as u64 * 3) / 2000).clamp(8, 50);
+        let interval_us = self.tick_interval_us();
+        let motion_due = has_motion
+            && (force || now.duration_since(self.last_motion_sent).as_micros() as u64 >= interval_us);
+        let arq_due_ms = ((self.srtt_us as u64 * 2) / 1000).clamp(4, 25);
         let has_arq = self
             .unacked
             .back()
             .is_some_and(|e| now.duration_since(e.last_sent).as_millis() as u64 >= arq_due_ms);
-        let hb_due = now.duration_since(self.last_packet_sent) >= Duration::from_millis(250);
+        let hb_ms = if self.active { 25 } else { 60 };
+        let hb_due = now.duration_since(self.last_packet_sent) >= Duration::from_millis(hb_ms);
 
-        if !force && !has_motion && !has_arq && !hb_due {
+        if !force && !motion_due && !has_arq && !hb_due {
             return None;
+        }
+        if has_motion {
+            self.last_motion_sent = now;
         }
 
         let seq = self.next_seq;
@@ -397,6 +416,7 @@ pub struct InputReceiverEngine {
     held_btn_mask: u8,
     btn_mismatch_since: [Option<Instant>; 5],
     last_rx_at: Instant,
+    last_ack_sent: Instant,
     rx_packets: u64,
 }
 
@@ -408,13 +428,33 @@ impl Default for InputReceiverEngine {
 
 impl InputReceiverEngine {
     pub fn new() -> Self {
+        let now = Instant::now();
         Self {
             last_ev_id: 0,
             active: false,
             held_btn_mask: 0,
             btn_mismatch_since: [None; 5],
-            last_rx_at: Instant::now(),
+            last_rx_at: now,
+            last_ack_sent: now - Duration::from_secs(1),
             rx_packets: 0,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn ack_if_due(&mut self) -> Option<InputAckPacket> {
+        if self.active && self.last_ack_sent.elapsed() >= Duration::from_millis(35) {
+            self.last_ack_sent = Instant::now();
+            Some(InputAckPacket {
+                ack_ev: self.last_ev_id,
+                echo_seq: 0,
+                rx_ts_us: 0,
+                loss_hint_bps: 0,
+            })
+        } else {
+            None
         }
     }
 
@@ -548,7 +588,12 @@ impl InputReceiverEngine {
             }
         }
 
-        if discrete_applied || (pkt.seq & 0x0F) == 0 {
+        if discrete_applied
+            || is_hb
+            || (pkt.seq & 0x03) == 0
+            || self.last_ack_sent.elapsed() >= Duration::from_millis(25)
+        {
+            self.last_ack_sent = Instant::now();
             Some(InputAckPacket {
                 ack_ev: self.last_ev_id,
                 echo_seq: pkt.seq,
@@ -579,7 +624,7 @@ pub fn run_input_sender(
     stop: Arc<AtomicBool>,
     srtt_out: Arc<AtomicU32>,
 ) -> io::Result<()> {
-    let _boost = BoostThreadGuard::new("Games", false);
+    let _boost = BoostThreadGuard::new("Games", true);
     let sock = UdpSocket::bind(("0.0.0.0", bind_port))?;
     tune_udp_socket(&sock, 256 * 1024, 256 * 1024, Some(100), Some(1))?;
     let _ = sock.set_nonblocking(true);
@@ -619,7 +664,7 @@ pub fn run_input_sender(
             let _ = sock.send_to(&tx_buf[..n], peer_addr);
         }
 
-        sleep_precise_us(timer.as_ref(), engine.tick_interval_us().min(4000));
+        sleep_precise_us(timer.as_ref(), 500);
     }
     Ok(())
 }
@@ -635,17 +680,23 @@ where
 {
     let _boost = BoostThreadGuard::new("Games", true);
     let sock = UdpSocket::bind(("0.0.0.0", bind_port))?;
-    tune_udp_socket(&sock, 256 * 1024, 512 * 1024, Some(50), Some(100))?;
+    tune_udp_socket(&sock, 256 * 1024, 512 * 1024, Some(50), Some(35))?;
 
     let mut engine = InputReceiverEngine::new();
     let mut rx_buf = [0u8; 512];
     let mut ack_plain = [0u8; InputAckPacket::WIRE_LEN];
     let mut ack_sealed = [0u8; 64];
     let mut cmds = Vec::with_capacity(16);
+    let mut last_src: Option<SocketAddr> = None;
+    let mut _qos: Option<QosFlowGuard> = None;
 
     while !stop.load(Ordering::Acquire) {
         match sock.recv_from(&mut rx_buf) {
             Ok((n, src)) => {
+                if last_src != Some(src) {
+                    last_src = Some(src);
+                    _qos = QosFlowGuard::attach(&sock, src, QosClass::Voice);
+                }
                 cmds.clear();
                 if let Some(ack) = engine.process_packet(&mut cipher, &rx_buf[..n], &mut cmds)
                     && let Ok(an) = ack.encode_into(&mut ack_plain)
@@ -666,6 +717,15 @@ where
                 engine.check_idle_release(&mut cmds);
                 if !cmds.is_empty() {
                     on_commands(&cmds);
+                }
+                // Keep Wi-Fi radio in CAM while KVM is active with 40ms lightweight keepalive ACKs.
+                if let Some(src) = last_src
+                    && let Some(ack) = engine.ack_if_due()
+                    && let Ok(an) = ack.encode_into(&mut ack_plain)
+                    && let Ok(sn) =
+                        cipher.seal_next(b"dt-ack", &ack_plain[..an], &mut ack_sealed)
+                {
+                    let _ = sock.send_to(&ack_sealed[..sn], src);
                 }
             }
             Err(_) => {}

@@ -31,7 +31,6 @@ fn is_ignored_shell_class(cls: &str) -> bool {
             | "tooltips_class32"
             | "MultitaskingViewFrame"
             | "ForegroundStaging"
-            | "ApplicationFrameWindow"
     )
 }
 
