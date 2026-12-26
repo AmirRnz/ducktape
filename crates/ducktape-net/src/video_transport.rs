@@ -162,8 +162,10 @@ impl VideoSender {
             return Ok(0);
         }
 
-        // Pace larger frames over Wi-Fi so router queues don't drop keyframe bursts.
-        let pace_us = if total > 24 {
+        // Pace larger frames over Wi-Fi so router queues don't stall mouse input or drop bursts.
+        let pace_us = if total > 40 {
+            450
+        } else if total > 24 {
             350
         } else if total > 8 {
             (2000 / total as u64).clamp(60, 250)

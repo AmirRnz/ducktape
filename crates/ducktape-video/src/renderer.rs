@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_BITMAP_PROPERTIES, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_IMMEDIATELY, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory,
     ID2D1HwndRenderTarget,
@@ -566,16 +566,15 @@ impl ProjectionViewer {
             b: 26.0 / 255.0,
             a: 1.0,
         };
+        let interp = if fit_w == i32::from(w) && fit_h == i32::from(h) {
+            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+        };
         unsafe {
             rt.BeginDraw();
             rt.Clear(Some(&bg));
-            rt.DrawBitmap(
-                bmp,
-                Some(&dst),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
+            rt.DrawBitmap(bmp, Some(&dst), 1.0, interp, None);
             if let Err(e) = rt.EndDraw(None, None) {
                 if e.code() == D2DERR_RECREATE_TARGET {
                     self.d2d_rt = None;

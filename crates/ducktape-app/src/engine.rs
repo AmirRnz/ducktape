@@ -30,9 +30,9 @@ use ducktape_video::ducktile::{DuckTileDecoder, DuckTileEncoder, TileRect};
 use ducktape_video::mf_h264::{MfH264Decoder, probe_gpu_capabilities};
 use ducktape_video::renderer::{ProjectionViewer, ViewerEvent};
 use ducktape_video::watcher::{
-    WindowDragWatcher, activate_window_for_input, find_foreground_app_window,
-    get_window_bounds_raw, get_window_text_raw, is_window_alive_and_visible,
-    is_window_foreground_or_owned, resize_window_to_size,
+    BackgroundWindowInput, WindowDragWatcher, activate_window_for_input,
+    find_foreground_app_window, get_window_bounds_raw, get_window_text_raw,
+    is_window_alive_and_visible, is_window_foreground_or_owned, resize_window_to_size,
 };
 use ducktape_video::window_capture::{WindowCaptureTick, WindowCapturer};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -93,6 +93,7 @@ pub struct SharedTelemetry {
     pub linked: AtomicBool,
     pub video_awake: AtomicBool,
     pub game_mode: AtomicBool,
+    pub keep_window_in_background: AtomicBool,
     pub rtt_us: Arc<AtomicU32>,
     pub fps: AtomicU32,
     pub peer_name: Mutex<String>,
@@ -122,10 +123,12 @@ pub struct SharedTelemetry {
 impl SharedTelemetry {
     pub fn new(cfg: AppConfig) -> Arc<Self> {
         let game = cfg.game_mode_rel;
+        let bg_win = cfg.keep_window_in_background;
         Arc::new(Self {
             linked: AtomicBool::new(false),
             video_awake: AtomicBool::new(false),
             game_mode: AtomicBool::new(game),
+            keep_window_in_background: AtomicBool::new(bg_win),
             rtt_us: Arc::new(AtomicU32::new(0)),
             fps: AtomicU32::new(0),
             peer_name: Mutex::new(String::new()),
@@ -967,6 +970,7 @@ fn run_active_session(
     let mut last_peer_rx = Instant::now();
     let mut end_reason = "stream closed";
     let mut remote_win_injector = InputInjector::new();
+    let mut bg_win_input = BackgroundWindowInput::new();
 
     while !state.stop_flag.load(Ordering::Acquire)
         && !state.reload_flag.load(Ordering::Acquire)
@@ -1083,6 +1087,10 @@ fn run_active_session(
                             })
                         });
                         if let Some((hwnd, ox, oy)) = target {
+                            if state.keep_window_in_background.load(Ordering::Relaxed) {
+                                bg_win_input.dispatch(hwnd, ox, oy, kind, x, y, param1, param2);
+                                continue;
+                            }
                             let sx = ox + x;
                             let sy = oy + y;
                             match kind {
@@ -1185,6 +1193,7 @@ fn run_active_session(
                     }
                     ControlMsg::RemoteWindowClose if cfg.device_role() == DeviceRole::Server => {
                         remote_win_injector.release_all();
+                        bg_win_input.reset();
                         state.stop_share_flag.store(true, Ordering::Release);
                     }
                     _ => {}
@@ -1223,6 +1232,7 @@ fn run_active_session(
         let _ = h.join();
     }
     remote_win_injector.release_all();
+    bg_win_input.reset();
     *shared_window.lock().unwrap() = None;
     *state.shared_window_title.lock().unwrap() = String::new();
     state.linked.store(false, Ordering::Release);
@@ -1559,7 +1569,7 @@ fn run_host_video_loop(
                         pending_kf = false;
                         last_bgra = frame.bgra;
                         refine_band = if codec == VideoCodec::DuckTileMotion {
-                            Some((0, Instant::now() + Duration::from_millis(150)))
+                            Some((0, Instant::now() + Duration::from_millis(80)))
                         } else {
                             None
                         };
@@ -1600,7 +1610,7 @@ fn run_host_video_loop(
                         fps_count += 1;
                         pending_kf = false;
                         refine_band = if codec == VideoCodec::DuckTileMotion {
-                            Some((0, Instant::now() + Duration::from_millis(150)))
+                            Some((0, Instant::now() + Duration::from_millis(80)))
                         } else {
                             None
                         };
@@ -1645,8 +1655,9 @@ fn run_host_video_loop(
                         }
                     }
                     refine_band = if (u32::from(band) + 1) < STRIPS {
-                        Some((band + 1, Instant::now() + Duration::from_millis(20)))
+                        Some((band + 1, Instant::now() + Duration::from_millis(12)))
                     } else {
+                        enc.mark_lossless_synced();
                         None
                     };
                 } else {

@@ -16,14 +16,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, HICON, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW,
-    MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-    MF_STRING, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, HICON, IMAGE_ICON, LR_DEFAULTSIZE,
+    LR_SHARED, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED,
+    MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
+    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_TRAY_QUIT: u32 = WM_APP + 2;
@@ -40,6 +41,7 @@ const IDM_RELEASE_INPUT: usize = 1010;
 const IDM_DISCONNECT: usize = 1011;
 const IDM_AUTO_CONNECT: usize = 1012;
 const IDM_STOP_SHARE: usize = 1015;
+const IDM_BG_WINDOW_INPUT: usize = 1016;
 const IDM_CONNECT_PEER_BASE: usize = 1200;
 const IDM_SHARE_WIN_BASE: usize = 1300;
 const IDM_EXIT: usize = 1099;
@@ -70,6 +72,26 @@ fn spawn_self_with_arg(arg: &str) {
     }
 }
 
+/// Close any open DuckTape Settings windows so quitting from tray never leaves UI windows behind.
+fn close_all_settings_windows() {
+    unsafe extern "system" fn enum_cb(hwnd: HWND, _lparam: LPARAM) -> BOOL {
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if n > 0 {
+            let cls = String::from_utf16_lossy(&buf[..n as usize]);
+            if cls == "DuckTapeSettingsWnd" {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(0));
+    }
+}
+
 fn show_toast_box(title: &str, msg: &str, is_err: bool) {
     let w_title = wide(title);
     let w_msg = wide(msg);
@@ -81,9 +103,13 @@ fn show_toast_box(title: &str, msg: &str, is_err: bool) {
 
 pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
     let eng_state = Arc::clone(&state);
+    let (tx_eng_done, rx_eng_done) = std::sync::mpsc::channel::<()>();
     let eng_thread = std::thread::Builder::new()
         .name("ducktape-engine".into())
-        .spawn(move || crate::engine::run_daemon_engine(eng_state))
+        .spawn(move || {
+            crate::engine::run_daemon_engine(eng_state);
+            let _ = tx_eng_done.send(());
+        })
         .expect("spawn engine");
 
     let ipc_state = Arc::clone(&state);
@@ -133,6 +159,9 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
                 ipc_state
                     .game_mode
                     .store(new_cfg.game_mode_rel, Ordering::Release);
+                ipc_state
+                    .keep_window_in_background
+                    .store(new_cfg.keep_window_in_background, Ordering::Release);
                 *ipc_state.config.lock().unwrap() = new_cfg;
                 ipc_state.reload_flag.store(true, Ordering::Release);
                 "OK".into()
@@ -243,6 +272,7 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
                 "OK".into()
             }
             "QUIT" => {
+                close_all_settings_windows();
                 ipc_state.stop_flag.store(true, Ordering::Release);
                 unsafe {
                     let _ = PostMessageW(
@@ -317,9 +347,17 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
         drop(Box::from_raw(ctx_ptr));
     }
 
+    close_all_settings_windows();
     ipc_stop.store(true, Ordering::Release);
     state.stop_flag.store(true, Ordering::Release);
-    let _ = eng_thread.join();
+    if rx_eng_done
+        .recv_timeout(std::time::Duration::from_millis(2500))
+        .is_ok()
+    {
+        let _ = eng_thread.join();
+    } else {
+        std::process::exit(0);
+    }
 }
 
 unsafe extern "system" fn tray_wnd_proc(
@@ -446,6 +484,17 @@ unsafe extern "system" fn tray_wnd_proc(
                 IDM_STOP_SHARE => {
                     ctx.state.stop_share_flag.store(true, Ordering::Release);
                 }
+                IDM_BG_WINDOW_INPUT => {
+                    let en = {
+                        let mut cfg = ctx.state.config.lock().unwrap();
+                        cfg.keep_window_in_background = !cfg.keep_window_in_background;
+                        let _ = cfg.save();
+                        cfg.keep_window_in_background
+                    };
+                    ctx.state
+                        .keep_window_in_background
+                        .store(en, Ordering::Release);
+                }
                 IDM_PAIR => {
                     let pin = generate_pairing_pin();
                     ctx.state.manual_disconnect.store(false, Ordering::Release);
@@ -495,6 +544,7 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 IDM_RELEASE_INPUT => ctx.state.force_release_flag.store(true, Ordering::Release),
                 IDM_EXIT => {
+                    close_all_settings_windows();
                     ctx.state.stop_flag.store(true, Ordering::Release);
                     unsafe { PostQuitMessage(0) };
                 }
@@ -669,6 +719,17 @@ fn show_context_menu(ctx: &mut TrayCtx) {
                 PCWSTR(wide(&format!("Stop Sharing ({shared_title})")).as_ptr()),
             );
         }
+        let bg_flags = if ctx.state.keep_window_in_background.load(Ordering::Relaxed) {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        let _ = AppendMenuW(
+            menu,
+            bg_flags,
+            IDM_BG_WINDOW_INPUT,
+            PCWSTR(wide("Keep Shared Window in Background").as_ptr()),
+        );
         let gm_flags = if ctx.state.game_mode.load(Ordering::Relaxed) {
             MF_STRING | MF_CHECKED
         } else {

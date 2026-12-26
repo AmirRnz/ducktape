@@ -1,21 +1,38 @@
+use ducktape_protocol::{
+    KEY_FLAG_EXTENDED, KEY_FLAG_USE_VK, RWIN_INPUT_BTN_DOWN, RWIN_INPUT_BTN_UP,
+    RWIN_INPUT_FOCUS_LOST, RWIN_INPUT_HWHEEL, RWIN_INPUT_KEY_DOWN, RWIN_INPUT_KEY_UP,
+    RWIN_INPUT_MOVE, RWIN_INPUT_WHEEL,
+};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW, ToUnicodeEx, VK_CAPITAL,
+    VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST,
-    HWND_TOP, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, PM_REMOVE,
-    PeekMessageW, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow, SwitchToThisWindow,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WS_CHILD, WS_EX_TOOLWINDOW, WindowFromPoint,
+    BringWindowToTop, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
+    ChildWindowFromPointEx, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsChild, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow,
+    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_CHAR,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CHILD, WS_EX_TOOLWINDOW,
+    WindowFromPoint,
 };
 use windows::core::BOOL;
 
@@ -306,7 +323,16 @@ pub fn resize_window_to_size(
         let vw = width.clamp(240, work_w);
         let vh = height.clamp(180, work_h);
         if IsZoomed(hwnd).as_bool() && (vw < work_w || vh < work_h) {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                let _ = SetWindowPlacement(hwnd, &wp);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
         }
 
         let mut raw = RECT::default();
@@ -417,4 +443,370 @@ unsafe extern "system" fn drag_event_proc(
             }
         }
     });
+}
+
+const MK_LBUTTON: usize = 0x0001;
+const MK_RBUTTON: usize = 0x0002;
+const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
+const MK_MBUTTON: usize = 0x0010;
+const MK_XBUTTON1: usize = 0x0020;
+const MK_XBUTTON2: usize = 0x0040;
+const WA_ACTIVE_U: usize = 1;
+
+#[inline]
+fn pack_point_lparam(x: i32, y: i32) -> LPARAM {
+    let lo = (x as i16 as u16) as usize;
+    let hi = (y as i16 as u16) as usize;
+    LPARAM(((hi << 16) | lo) as isize)
+}
+
+/// Dispatches mouse, scroll, and keyboard input directly to a shared PC window's Win32 message
+/// queue without changing Z-order, stealing main-PC focus, or moving the main-PC cursor.
+pub struct BackgroundWindowInput {
+    last_root_hwnd: isize,
+    last_target_hwnd: isize,
+    held_buttons: u8,
+    shift_down: bool,
+    ctrl_down: bool,
+    alt_down: bool,
+}
+
+impl Default for BackgroundWindowInput {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BackgroundWindowInput {
+    pub fn new() -> Self {
+        Self {
+            last_root_hwnd: 0,
+            last_target_hwnd: 0,
+            held_buttons: 0,
+            shift_down: false,
+            ctrl_down: false,
+            alt_down: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.release_held_buttons();
+        self.last_root_hwnd = 0;
+        self.last_target_hwnd = 0;
+        self.shift_down = false;
+        self.ctrl_down = false;
+        self.alt_down = false;
+    }
+
+    fn mk_flags(&self) -> usize {
+        let mut f = 0usize;
+        if (self.held_buttons & (1 << 0)) != 0 {
+            f |= MK_LBUTTON;
+        }
+        if (self.held_buttons & (1 << 1)) != 0 {
+            f |= MK_RBUTTON;
+        }
+        if (self.held_buttons & (1 << 2)) != 0 {
+            f |= MK_MBUTTON;
+        }
+        if (self.held_buttons & (1 << 3)) != 0 {
+            f |= MK_XBUTTON1;
+        }
+        if (self.held_buttons & (1 << 4)) != 0 {
+            f |= MK_XBUTTON2;
+        }
+        if self.shift_down {
+            f |= MK_SHIFT;
+        }
+        if self.ctrl_down {
+            f |= MK_CONTROL;
+        }
+        f
+    }
+
+    fn resolve_child_target(root: HWND, sx: i32, sy: i32) -> (HWND, i32, i32) {
+        unsafe {
+            let mut cur = root;
+            for _ in 0..12 {
+                let mut pt = POINT { x: sx, y: sy };
+                if !ScreenToClient(cur, &mut pt).as_bool() {
+                    return (cur, 0, 0);
+                }
+                let child = ChildWindowFromPointEx(
+                    cur,
+                    pt,
+                    CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT,
+                );
+                if child.0.is_null() || child == cur {
+                    return (cur, pt.x, pt.y);
+                }
+                cur = child;
+            }
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(cur, &mut pt);
+            (cur, pt.x, pt.y)
+        }
+    }
+
+    fn valid_last_target(&self, root: HWND) -> Option<HWND> {
+        if self.last_target_hwnd == 0 || self.last_root_hwnd != (root.0 as isize) {
+            return None;
+        }
+        let t = HWND(self.last_target_hwnd as *mut c_void);
+        unsafe {
+            if IsWindow(Some(t)).as_bool() && (t == root || IsChild(root, t).as_bool()) {
+                Some(t)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn release_held_buttons(&mut self) {
+        if self.held_buttons == 0 {
+            return;
+        }
+        let target = if self.last_target_hwnd != 0 {
+            HWND(self.last_target_hwnd as *mut c_void)
+        } else {
+            HWND(self.last_root_hwnd as *mut c_void)
+        };
+        let buttons = self.held_buttons;
+        self.held_buttons = 0;
+        if target.0.is_null() || !unsafe { IsWindow(Some(target)).as_bool() } {
+            return;
+        }
+        let lp = pack_point_lparam(0, 0);
+        for b in 1..=5u8 {
+            if (buttons & (1 << (b - 1))) != 0 {
+                let (msg, wp) = match b {
+                    1 => (WM_LBUTTONUP, 0usize),
+                    2 => (WM_RBUTTONUP, 0usize),
+                    3 => (WM_MBUTTONUP, 0usize),
+                    4 => (WM_XBUTTONUP, 1usize << 16),
+                    5 => (WM_XBUTTONUP, 2usize << 16),
+                    _ => continue,
+                };
+                unsafe {
+                    let _ = PostMessageW(Some(target), msg, WPARAM(wp), lp);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch(
+        &mut self,
+        hwnd_raw: isize,
+        ox: i32,
+        oy: i32,
+        kind: u8,
+        x: i32,
+        y: i32,
+        param1: u16,
+        param2: u8,
+    ) {
+        let root = HWND(hwnd_raw as *mut c_void);
+        if root.0.is_null() || !unsafe { IsWindow(Some(root)).as_bool() } {
+            return;
+        }
+        if self.last_root_hwnd != hwnd_raw {
+            self.release_held_buttons();
+            self.last_root_hwnd = hwnd_raw;
+            self.last_target_hwnd = 0;
+        }
+
+        let sx = ox + x;
+        let sy = oy + y;
+
+        match kind {
+            RWIN_INPUT_MOVE => {
+                let (target, cx, cy) = if self.held_buttons != 0
+                    && let Some(t) = self.valid_last_target(root)
+                {
+                    let mut pt = POINT { x: sx, y: sy };
+                    unsafe {
+                        let _ = ScreenToClient(t, &mut pt);
+                    }
+                    (t, pt.x, pt.y)
+                } else {
+                    Self::resolve_child_target(root, sx, sy)
+                };
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(target),
+                        WM_MOUSEMOVE,
+                        WPARAM(self.mk_flags()),
+                        pack_point_lparam(cx, cy),
+                    );
+                }
+            }
+            RWIN_INPUT_BTN_DOWN => {
+                let btn = param1 as u8;
+                let (target, cx, cy) = Self::resolve_child_target(root, sx, sy);
+                if (1..=5).contains(&btn) {
+                    self.held_buttons |= 1 << (btn - 1);
+                }
+                self.last_target_hwnd = target.0 as isize;
+                let lp = pack_point_lparam(cx, cy);
+                let mk = self.mk_flags();
+                let (msg, wp) = match btn {
+                    1 => (WM_LBUTTONDOWN, mk),
+                    2 => (WM_RBUTTONDOWN, mk),
+                    3 => (WM_MBUTTONDOWN, mk),
+                    4 => (WM_XBUTTONDOWN, mk | (1usize << 16)),
+                    5 => (WM_XBUTTONDOWN, mk | (2usize << 16)),
+                    _ => return,
+                };
+                unsafe {
+                    // Logically activate and focus inside the target window without touching Z-order.
+                    let _ = PostMessageW(Some(root), WM_ACTIVATE, WPARAM(WA_ACTIVE_U), LPARAM(0));
+                    let _ = PostMessageW(Some(target), WM_SETFOCUS, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(mk), lp);
+                    let _ = PostMessageW(Some(target), msg, WPARAM(wp), lp);
+                }
+            }
+            RWIN_INPUT_BTN_UP => {
+                let btn = param1 as u8;
+                if (1..=5).contains(&btn) {
+                    self.held_buttons &= !(1 << (btn - 1));
+                }
+                let (target, cx, cy) = if let Some(t) = self.valid_last_target(root) {
+                    let mut pt = POINT { x: sx, y: sy };
+                    unsafe {
+                        let _ = ScreenToClient(t, &mut pt);
+                    }
+                    (t, pt.x, pt.y)
+                } else {
+                    Self::resolve_child_target(root, sx, sy)
+                };
+                let lp = pack_point_lparam(cx, cy);
+                let mk = self.mk_flags();
+                let (msg, wp) = match btn {
+                    1 => (WM_LBUTTONUP, mk),
+                    2 => (WM_RBUTTONUP, mk),
+                    3 => (WM_MBUTTONUP, mk),
+                    4 => (WM_XBUTTONUP, mk | (1usize << 16)),
+                    5 => (WM_XBUTTONUP, mk | (2usize << 16)),
+                    _ => return,
+                };
+                unsafe {
+                    let _ = PostMessageW(Some(target), msg, WPARAM(wp), lp);
+                }
+            }
+            RWIN_INPUT_WHEEL | RWIN_INPUT_HWHEEL => {
+                let (target, _, _) = Self::resolve_child_target(root, sx, sy);
+                let delta_bits = (param1 as usize) << 16;
+                let wp = WPARAM(delta_bits | self.mk_flags());
+                let lp = pack_point_lparam(sx, sy);
+                let msg = if kind == RWIN_INPUT_HWHEEL {
+                    WM_MOUSEHWHEEL
+                } else {
+                    WM_MOUSEWHEEL
+                };
+                unsafe {
+                    let _ = PostMessageW(Some(target), msg, wp, lp);
+                }
+            }
+            RWIN_INPUT_KEY_DOWN | RWIN_INPUT_KEY_UP => {
+                let down = kind == RWIN_INPUT_KEY_DOWN;
+                let target = self.valid_last_target(root).unwrap_or(root);
+                let use_vk = (param2 & KEY_FLAG_USE_VK) != 0;
+                let ext = (param2 & KEY_FLAG_EXTENDED) != 0;
+                unsafe {
+                    let tid = GetWindowThreadProcessId(target, None);
+                    let hkl = GetKeyboardLayout(tid);
+                    let (vk, scan_byte) = if use_vk {
+                        (u32::from(param1), 0u32)
+                    } else {
+                        let sc = u32::from(param1 & 0xFF);
+                        let sc_ext = if ext { 0xE000 | sc } else { sc };
+                        let mapped = MapVirtualKeyExW(sc_ext, MAPVK_VSC_TO_VK_EX, Some(hkl));
+                        let vk = if mapped != 0 {
+                            mapped
+                        } else {
+                            MapVirtualKeyExW(sc, MAPVK_VSC_TO_VK_EX, Some(hkl))
+                        };
+                        (vk, sc)
+                    };
+                    if vk == 0 {
+                        return;
+                    }
+                    match vk as u16 {
+                        v if v == VK_SHIFT.0 || v == VK_LSHIFT.0 || v == VK_RSHIFT.0 => {
+                            self.shift_down = down;
+                        }
+                        v if v == VK_CONTROL.0 || v == VK_LCONTROL.0 || v == VK_RCONTROL.0 => {
+                            self.ctrl_down = down;
+                        }
+                        v if v == VK_MENU.0 || v == VK_LMENU.0 || v == VK_RMENU.0 => {
+                            self.alt_down = down;
+                        }
+                        _ => {}
+                    }
+
+                    let ext_bit = if ext { 1usize << 24 } else { 0 };
+                    let lp_val = if down {
+                        1usize | ((scan_byte as usize) << 16) | ext_bit
+                    } else {
+                        1usize
+                            | ((scan_byte as usize) << 16)
+                            | ext_bit
+                            | (1usize << 30)
+                            | (1usize << 31)
+                    };
+                    let msg = if self.alt_down {
+                        if down { WM_SYSKEYDOWN } else { WM_SYSKEYUP }
+                    } else if down {
+                        WM_KEYDOWN
+                    } else {
+                        WM_KEYUP
+                    };
+
+                    if down && !self.ctrl_down && !self.alt_down {
+                        let mut ks = [0u8; 256];
+                        if self.shift_down {
+                            ks[usize::from(VK_SHIFT.0)] = 0x80;
+                            ks[usize::from(VK_LSHIFT.0)] = 0x80;
+                        }
+                        if (GetKeyState(i32::from(VK_CAPITAL.0)) & 1) != 0 {
+                            ks[usize::from(VK_CAPITAL.0)] = 0x01;
+                        }
+                        let mut utf16 = [0u16; 8];
+                        let n = ToUnicodeEx(vk, scan_byte, &ks, &mut utf16, 0, Some(hkl));
+                        if n > 0 {
+                            let mut posted_printable = false;
+                            for &ch in &utf16[..(n as usize).min(utf16.len())] {
+                                if ch >= 0x20 {
+                                    let _ = PostMessageW(
+                                        Some(target),
+                                        WM_CHAR,
+                                        WPARAM(usize::from(ch)),
+                                        LPARAM(lp_val as isize),
+                                    );
+                                    posted_printable = true;
+                                }
+                            }
+                            // Printable chars are delivered solely via WM_CHAR so the target app's
+                            // TranslateMessage does not emit a second duplicate character while
+                            // preserving Shift/layout casing from ToUnicodeEx.
+                            if posted_printable {
+                                return;
+                            }
+                        }
+                    }
+
+                    let _ = PostMessageW(Some(target), msg, WPARAM(vk as usize), LPARAM(lp_val as isize));
+                }
+            }
+            RWIN_INPUT_FOCUS_LOST => {
+                self.release_held_buttons();
+                self.shift_down = false;
+                self.ctrl_down = false;
+                self.alt_down = false;
+            }
+            _ => {}
+        }
+    }
 }

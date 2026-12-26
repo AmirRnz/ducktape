@@ -590,7 +590,7 @@ impl InputReceiverEngine {
 
         if discrete_applied
             || is_hb
-            || (pkt.seq & 0x03) == 0
+            || (pkt.seq & 0x0F) == 0
             || self.last_ack_sent.elapsed() >= Duration::from_millis(25)
         {
             self.last_ack_sent = Instant::now();

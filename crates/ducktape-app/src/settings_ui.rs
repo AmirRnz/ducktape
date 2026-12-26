@@ -47,15 +47,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_CENTER, ES_LEFT, ES_NUMBER,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_CENTER, ES_LEFT, ES_NUMBER, FindWindowW,
     GetClientRect, GetCursorPos, GetIconInfo, GetMessageW, GetWindowTextW, HCURSOR, HICON, HMENU,
     ICONINFO, IDC_ARROW, IDC_HAND, IDC_SIZEALL, IMAGE_ICON, LR_SHARED, LoadCursorW, LoadImageW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetCursor, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WM_APP, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
+    WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 use windows_numerics::Vector2;
@@ -431,6 +432,21 @@ fn load_icon_bitmap(rt: &ID2D1HwndRenderTarget, hicon: HICON) -> Option<ID2D1Bit
 }
 
 pub fn run_settings_window() {
+    // Single-instance Settings window: focus existing window instead of spawning duplicates.
+    if let Ok(existing) = unsafe {
+        FindWindowW(
+            PCWSTR(wide("DuckTapeSettingsWnd").as_ptr()),
+            PCWSTR::null(),
+        )
+    } && !existing.0.is_null()
+    {
+        unsafe {
+            let _ = ShowWindow(existing, SW_RESTORE);
+            let _ = SetForegroundWindow(existing);
+        }
+        return;
+    }
+
     unsafe {
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
@@ -904,7 +920,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            &format!("v0.4.1  ·  Device ID {}", st.fingerprint),
+            &format!("v0.4.2  ·  Device ID {}", st.fingerprint),
             D2D_RECT_F {
                 left: 86.0,
                 top: 44.0,

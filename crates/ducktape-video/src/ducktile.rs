@@ -94,6 +94,31 @@ pub fn coalesce_dirty_rects(rects: &[TileRect], max_tiles: usize) -> Vec<TileRec
     out
 }
 
+#[inline]
+fn quantize_luma(y: i32, shift: u32) -> u8 {
+    if shift == 0 {
+        return y.clamp(0, 255) as u8;
+    }
+    let half = 1i32 << (shift - 1);
+    (((y + half) >> shift) << shift).clamp(0, 255) as u8
+}
+
+/// Symmetric signed quantization centered on 0 (stored biased by +128) so near-gray
+/// pixels always quantize cleanly to neutral 128 without cyan/magenta/green color shifts.
+#[inline]
+fn quantize_chroma(val: i32, shift: u32) -> u8 {
+    if shift == 0 {
+        return (val + 128).clamp(0, 255) as u8;
+    }
+    let half = 1i32 << (shift - 1);
+    let q = if val >= 0 {
+        ((val + half) >> shift) << shift
+    } else {
+        -(((half - val) >> shift) << shift)
+    };
+    (q + 128).clamp(0, 255) as u8
+}
+
 pub struct DuckTileEncoder {
     width: u16,
     height: u16,
@@ -101,6 +126,7 @@ pub struct DuckTileEncoder {
     temp_move_bgra: Vec<u8>,
     planar_scratch: Vec<u8>,
     has_keyframe: bool,
+    shadow_lossy: bool,
 }
 
 impl DuckTileEncoder {
@@ -113,6 +139,7 @@ impl DuckTileEncoder {
             temp_move_bgra: Vec::new(),
             planar_scratch: Vec::with_capacity(64 * 1024),
             has_keyframe: false,
+            shadow_lossy: false,
         }
     }
 
@@ -123,11 +150,17 @@ impl DuckTileEncoder {
             self.shadow_bgra
                 .resize(usize::from(width) * usize::from(height) * 4, 0);
             self.has_keyframe = false;
+            self.shadow_lossy = false;
         }
     }
 
     pub fn invalidate(&mut self) {
         self.has_keyframe = false;
+        self.shadow_lossy = false;
+    }
+
+    pub fn mark_lossless_synced(&mut self) {
+        self.shadow_lossy = false;
     }
 
     pub fn has_keyframe(&self) -> bool {
@@ -213,9 +246,9 @@ impl DuckTileEncoder {
 
         if motion_lite {
             let encoded = self.encode_motion_lite(cur_bgra, stride);
-            // Keep shadow synced so later lossless refinement XORs cleanly!
             self.copy_to_shadow(cur_bgra, stride);
             self.has_keyframe = true;
+            self.shadow_lossy = true;
             return (VideoCodec::DuckTileMotion, encoded);
         }
 
@@ -235,6 +268,7 @@ impl DuckTileEncoder {
                 &full,
             );
             self.has_keyframe = true;
+            self.shadow_lossy = false;
             return (VideoCodec::DuckTileLossless, out);
         }
 
@@ -263,16 +297,18 @@ impl DuckTileEncoder {
                 &[],
                 &full,
             );
+            self.shadow_lossy = false;
             return (VideoCodec::DuckTileLossless, out);
         }
 
-        let out = self.encode_tiles_internal(
-            DuckTileMode::DeltaXorLossless,
-            cur_bgra,
-            stride,
-            moves,
-            &coalesced,
-        );
+        // Never XOR against a client canvas that still holds lossy MotionLite pixels:
+        // direct KeyframeLossless tile overwrites keep colors exact until full refinement finishes.
+        let mode = if self.shadow_lossy {
+            DuckTileMode::KeyframeLossless
+        } else {
+            DuckTileMode::DeltaXorLossless
+        };
+        let out = self.encode_tiles_internal(mode, cur_bgra, stride, moves, &coalesced);
         (VideoCodec::DuckTileLossless, out)
     }
 
@@ -424,30 +460,33 @@ impl DuckTileEncoder {
             self.encode_tiles_internal(DuckTileMode::KeyframeLossless, cur_bgra, stride, &[], &full);
         if !lossless.is_empty() && lossless.len() <= max_bytes {
             self.has_keyframe = true;
+            self.shadow_lossy = false;
             return (VideoCodec::DuckTileLossless, lossless);
         }
         let tiers = [
-            (false, 0xFCu8, 0xF8u8),
-            (false, 0xF0u8, 0xE0u8),
-            (true, 0xF8u8, 0xF0u8),
-            (true, 0xE0u8, 0xC0u8),
+            (false, 2u32, 3u32),
+            (false, 3u32, 4u32),
+            (true, 2u32, 3u32),
+            (true, 3u32, 4u32),
         ];
         let mut last_payload = Vec::new();
-        for &(half, ym, cm) in &tiers {
+        for &(half, ys, cs) in &tiers {
             let p = if half {
-                self.encode_motion_lite_half_quant(cur_bgra, stride, ym, cm)
+                self.encode_motion_lite_half_quant(cur_bgra, stride, ys, cs)
             } else {
-                self.encode_motion_lite_quant(cur_bgra, stride, ym, cm)
+                self.encode_motion_lite_quant(cur_bgra, stride, ys, cs)
             };
             if !p.is_empty() && p.len() <= max_bytes {
                 self.copy_to_shadow(cur_bgra, stride);
                 self.has_keyframe = true;
+                self.shadow_lossy = true;
                 return (VideoCodec::DuckTileMotion, p);
             }
             last_payload = p;
         }
         self.copy_to_shadow(cur_bgra, stride);
         self.has_keyframe = true;
+        self.shadow_lossy = true;
         (VideoCodec::DuckTileMotion, last_payload)
     }
 
@@ -476,15 +515,15 @@ impl DuckTileEncoder {
     /// Fast CPU-friendly 4:2:0 YCoCg-R quantized LZ4 frame for high-motion fallback
     /// when old laptop GPU cannot HW-decode H.264.
     fn encode_motion_lite(&mut self, cur_bgra: &[u8], stride: usize) -> Vec<u8> {
-        self.encode_motion_lite_quant(cur_bgra, stride, 0xFC, 0xF8)
+        self.encode_motion_lite_quant(cur_bgra, stride, 2, 3)
     }
 
     fn encode_motion_lite_quant(
         &mut self,
         cur_bgra: &[u8],
         stride: usize,
-        y_mask: u8,
-        c_mask: u8,
+        y_shift: u32,
+        c_shift: u32,
     ) -> Vec<u8> {
         let w = usize::from(self.width);
         let h = usize::from(self.height);
@@ -499,26 +538,29 @@ impl DuckTileEncoder {
         for row in 0..h {
             let src = &cur_bgra[row * stride..];
             let y_row = &mut y_plane[row * w..(row + 1) * w];
-            for col in 0..w {
+            for (col, y_px) in y_row.iter_mut().enumerate().take(w) {
                 let b = i32::from(src[col * 4]);
                 let g = i32::from(src[col * 4 + 1]);
                 let r = i32::from(src[col * 4 + 2]);
-                let y = (((r + (g << 1) + b) >> 2) as u8) & y_mask;
-                y_row[col] = y;
+                let y = (r + (g << 1) + b + 2) >> 2;
+                *y_px = quantize_luma(y, y_shift);
             }
         }
         for cy in 0..ch {
-            let sy = (cy * 2).min(h - 1);
-            let src = &cur_bgra[sy * stride..];
+            let sy0 = (cy * 2).min(h - 1);
+            let sy1 = (sy0 + 1).min(h - 1);
+            let r0 = &cur_bgra[sy0 * stride..];
+            let r1 = &cur_bgra[sy1 * stride..];
             for cx in 0..cw {
-                let sx = (cx * 2).min(w - 1) * 4;
-                let b = i32::from(src[sx]);
-                let g = i32::from(src[sx + 1]);
-                let r = i32::from(src[sx + 2]);
-                let co = (((((r - b) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
-                let cg = (((((g - ((r + b) >> 1)) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
-                u_plane[cy * cw + cx] = co;
-                v_plane[cy * cw + cx] = cg;
+                let sx0 = (cx * 2).min(w - 1) * 4;
+                let sx1 = (cx * 2 + 1).min(w - 1) * 4;
+                let b = (i32::from(r0[sx0]) + i32::from(r0[sx1]) + i32::from(r1[sx0]) + i32::from(r1[sx1]) + 2) >> 2;
+                let g = (i32::from(r0[sx0 + 1]) + i32::from(r0[sx1 + 1]) + i32::from(r1[sx0 + 1]) + i32::from(r1[sx1 + 1]) + 2) >> 2;
+                let r = (i32::from(r0[sx0 + 2]) + i32::from(r0[sx1 + 2]) + i32::from(r1[sx0 + 2]) + i32::from(r1[sx1 + 2]) + 2) >> 2;
+                let co = (r - b) / 2;
+                let cg = (2 * g - r - b) / 4;
+                u_plane[cy * cw + cx] = quantize_chroma(co, c_shift);
+                v_plane[cy * cw + cx] = quantize_chroma(cg, c_shift);
             }
         }
 
@@ -539,8 +581,8 @@ impl DuckTileEncoder {
         &mut self,
         cur_bgra: &[u8],
         stride: usize,
-        y_mask: u8,
-        c_mask: u8,
+        y_shift: u32,
+        c_shift: u32,
     ) -> Vec<u8> {
         let w = usize::from(self.width);
         let h = usize::from(self.height);
@@ -567,21 +609,25 @@ impl DuckTileEncoder {
                 let y01 = i32::from(r0[sx1 + 2]) + (i32::from(r0[sx1 + 1]) << 1) + i32::from(r0[sx1]);
                 let y10 = i32::from(r1[sx0 + 2]) + (i32::from(r1[sx0 + 1]) << 1) + i32::from(r1[sx0]);
                 let y11 = i32::from(r1[sx1 + 2]) + (i32::from(r1[sx1 + 1]) << 1) + i32::from(r1[sx1]);
-                *y_px = (((y00 + y01 + y10 + y11) >> 4) as u8) & y_mask;
+                let y = (y00 + y01 + y10 + y11 + 8) >> 4;
+                *y_px = quantize_luma(y, y_shift);
             }
         }
         for cy in 0..ch {
-            let sy = (cy * 4).min(h - 1);
-            let src = &cur_bgra[sy * stride..];
+            let sy0 = (cy * 4).min(h - 1);
+            let sy1 = (sy0 + 2).min(h - 1);
+            let r0 = &cur_bgra[sy0 * stride..];
+            let r1 = &cur_bgra[sy1 * stride..];
             for cx in 0..cw {
-                let sx = (cx * 4).min(w - 1) * 4;
-                let b = i32::from(src[sx]);
-                let g = i32::from(src[sx + 1]);
-                let r = i32::from(src[sx + 2]);
-                let co = (((((r - b) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
-                let cg = (((((g - ((r + b) >> 1)) >> 1) + 128).clamp(0, 255)) as u8) & c_mask;
-                u_plane[cy * cw + cx] = co;
-                v_plane[cy * cw + cx] = cg;
+                let sx0 = (cx * 4).min(w - 1) * 4;
+                let sx1 = (cx * 4 + 2).min(w - 1) * 4;
+                let b = (i32::from(r0[sx0]) + i32::from(r0[sx1]) + i32::from(r1[sx0]) + i32::from(r1[sx1]) + 2) >> 2;
+                let g = (i32::from(r0[sx0 + 1]) + i32::from(r0[sx1 + 1]) + i32::from(r1[sx0 + 1]) + i32::from(r1[sx1 + 1]) + 2) >> 2;
+                let r = (i32::from(r0[sx0 + 2]) + i32::from(r0[sx1 + 2]) + i32::from(r1[sx0 + 2]) + i32::from(r1[sx1 + 2]) + 2) >> 2;
+                let co = (r - b) / 2;
+                let cg = (2 * g - r - b) / 4;
+                u_plane[cy * cw + cx] = quantize_chroma(co, c_shift);
+                v_plane[cy * cw + cx] = quantize_chroma(cg, c_shift);
             }
         }
 
@@ -988,5 +1034,46 @@ mod tests {
             dec_mode,
             DuckTileMode::MotionLiteYCoCg | DuckTileMode::MotionLiteHalfYCoCg
         ));
+    }
+
+    #[test]
+    fn motion_lite_neutral_gray_and_post_lossy_delta_have_no_color_glitch() {
+        let w = 64u16;
+        let h = 64u16;
+        let stride = usize::from(w) * 4;
+        let mut enc = DuckTileEncoder::new(w, h);
+        let mut dec = DuckTileDecoder::new(w, h);
+
+        // Near-gray dark UI surface where R < B by 1 (previously triggered & 0xC0 -> neon cyan!)
+        let mut frame = vec![0u8; usize::from(h) * stride];
+        for px in frame.as_chunks_mut::<4>().0.iter_mut() {
+            *px = [32, 31, 31, 255]; // B=32, G=31, R=31
+        }
+        let (_, lossy_bytes) = enc.encode_frame(&frame, stride, &[], &[], false, true);
+        dec.decode_into_canvas(&lossy_bytes).unwrap();
+        for px in dec.canvas_bgra.as_chunks::<4>().0 {
+            let b = i32::from(px[0]);
+            let g = i32::from(px[1]);
+            let r = i32::from(px[2]);
+            assert!((r - b).abs() <= 4 && (g - b).abs() <= 4, "chroma tint detected: {px:?}");
+            assert!((g - 31).abs() <= 4, "luma drift detected: {px:?}");
+        }
+
+        // Subsequent partial dirty tile after lossy MotionLite MUST NOT XOR against lossy canvas
+        let mut frame2 = frame.clone();
+        for y in 16..32 {
+            for x in 16..32 {
+                let off = y * stride + x * 4;
+                frame2[off] = 220;
+                frame2[off + 1] = 180;
+                frame2[off + 2] = 40;
+            }
+        }
+        let dirty = [TileRect { x: 16, y: 16, w: 16, h: 16 }];
+        let (_, upd_bytes) = enc.encode_frame(&frame2, stride, &[], &dirty, false, false);
+        let mode = dec.decode_into_canvas(&upd_bytes).unwrap();
+        assert_eq!(mode, DuckTileMode::KeyframeLossless);
+        let check_off = 20 * stride + 20 * 4;
+        assert_eq!(&dec.canvas_bgra[check_off..check_off + 3], &[220, 180, 40]);
     }
 }
