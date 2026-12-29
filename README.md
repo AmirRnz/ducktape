@@ -17,12 +17,13 @@
 
 ---
 
-DuckTape lets one keyboard and mouse seamlessly control two computers side by side over your local network, and project any running application window onto the Client screen as an interactive native desktop window—without installing virtual display drivers or hiding windows on the Server.
+DuckTape lets one keyboard and mouse seamlessly control two computers side by side over your local network, and project any running application window onto the Client screen as an interactive native desktop window—with automatic off-screen window parking when a secondary or virtual display is attached.
 
 ## Features
 
 - **Low-Latency Software KVM:** Moves pointer, keyboard, scroll, and clipboard (`Ctrl+C` / `Ctrl+V` for text and images) smoothly across any configured screen edge.
-- **Zero-Driver App Window Sharing:** Captures an individual Server window directly via Windows Graphics Capture (`WGC`) with automatic `PrintWindow` fallback—no virtual monitors, no screen mode glitches, and the app stays right where it is on the Server.
+- **Native App Window Sharing:** Captures an individual Server window directly via Windows Graphics Capture (`WGC`) with automatic `PrintWindow` fallback—no custom driver bundled in DuckTape, and works out of the box on single-monitor PCs.
+- **Off-Screen Secondary Display Parking:** If your Server PC has a secondary display space (such as a $3 HDMI/DP dummy plug or the signed open-source [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)), DuckTape automatically parks the shared window there—completely off your primary monitor—so **100% of apps** (including UWP/Store apps like Calculator, Electron apps like Discord, right-click menus, and drag-and-drop) work natively without ever popping over your main screen. DuckTape fences your PC mouse off the parking display, restores main-monitor focus when your cursor returns, and moves every parked window right back to your primary monitor when sharing stops.
 - **Two-Way Interactive Control:** Opens a resizable native window on the Client; clicks, scroll wheel, keyboard input, and window resizes drive the live application on the Server, and closing the viewer simply stops sharing without closing the app.
 - **Resilient Over Wi-Fi:** Adaptive motion coalescing with immediate discrete event flushes, unacked event tail + state bitmask recovery over UDP so keys or mouse buttons never get stuck on packet loss, and suppression of periodic Windows Wi-Fi background roaming scans while connected.
 - **Crisp `DuckTile` Video Pipeline:** Streams lossless 4:4:4 `DuckTile` dirty-tile deltas for crisp text and code, switching automatically to adaptive `DuckTile Motion` during heavy scrolling/video followed by a lossless refinement pass.
@@ -62,6 +63,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AmirRn
 
 - Press `Ctrl + Alt + Right`, drag an app window against the configured screen edge, or right-click the **Tray Icon → Share Window** to pick any open Server window.
 - Interact directly inside the Client window (click, scroll, type, or resize); close the Client window or choose **Stop Sharing** in the tray when finished.
+- **Want shared apps completely hidden from your main PC monitor?** Add a second display space to the Server PC (a cheap HDMI/DisplayPort dummy plug, or the free signed [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)). DuckTape detects it automatically—shared apps park off-screen there while streaming to your Client and return to your primary monitor as soon as you close the viewer.
 
 ## Keyboard Shortcuts
 

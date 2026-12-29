@@ -4,6 +4,7 @@ use crate::os_setup::{
     spawn_ipc_server, uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
+use ducktape_video::display::secondary_parking_monitor;
 use ducktape_video::watcher::list_shareable_windows;
 use std::process::Command;
 use std::sync::Arc;
@@ -42,6 +43,9 @@ const IDM_DISCONNECT: usize = 1011;
 const IDM_AUTO_CONNECT: usize = 1012;
 const IDM_STOP_SHARE: usize = 1015;
 const IDM_BG_WINDOW_INPUT: usize = 1016;
+const IDM_PARK_SECONDARY: usize = 1017;
+const IDM_FENCE_CURSOR: usize = 1018;
+const IDM_PARK_SETUP_INFO: usize = 1019;
 const IDM_CONNECT_PEER_BASE: usize = 1200;
 const IDM_SHARE_WIN_BASE: usize = 1300;
 const IDM_EXIT: usize = 1099;
@@ -159,6 +163,12 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
                 ipc_state
                     .game_mode
                     .store(new_cfg.game_mode_rel, Ordering::Release);
+                ipc_state
+                    .park_on_secondary_display
+                    .store(new_cfg.park_on_secondary_display, Ordering::Release);
+                ipc_state
+                    .fence_parking_cursor
+                    .store(new_cfg.fence_parking_cursor, Ordering::Release);
                 ipc_state
                     .keep_window_in_background
                     .store(new_cfg.keep_window_in_background, Ordering::Release);
@@ -484,6 +494,37 @@ unsafe extern "system" fn tray_wnd_proc(
                 IDM_STOP_SHARE => {
                     ctx.state.stop_share_flag.store(true, Ordering::Release);
                 }
+                IDM_PARK_SECONDARY => {
+                    let en = {
+                        let mut cfg = ctx.state.config.lock().unwrap();
+                        cfg.park_on_secondary_display = !cfg.park_on_secondary_display;
+                        let _ = cfg.save();
+                        cfg.park_on_secondary_display
+                    };
+                    ctx.state
+                        .park_on_secondary_display
+                        .store(en, Ordering::Release);
+                }
+                IDM_FENCE_CURSOR => {
+                    let en = {
+                        let mut cfg = ctx.state.config.lock().unwrap();
+                        cfg.fence_parking_cursor = !cfg.fence_parking_cursor;
+                        let _ = cfg.save();
+                        cfg.fence_parking_cursor
+                    };
+                    ctx.state
+                        .fence_parking_cursor
+                        .store(en, Ordering::Release);
+                }
+                IDM_PARK_SETUP_INFO => {
+                    std::thread::spawn(|| {
+                        show_toast_box(
+                            "Off-Screen Window Parking",
+                            "To keep shared apps (Discord, Calculator, Chrome, etc.) completely off your main monitor with 100% native mouse & keyboard support, add a 2nd display space to this PC:\n\n1. Software (Free): Install the signed Virtual Display Driver (github.com/VirtualDrivers/Virtual-Display-Driver).\n2. Hardware (Zero drivers): Plug a $3 HDMI/DisplayPort dummy plug into a free GPU port.\n\nDuckTape detects the 2nd display automatically, parks shared windows there while streaming them to your Client, keeps your PC cursor from wandering onto it, and returns every window to your main monitor when you stop sharing.",
+                            false,
+                        );
+                    });
+                }
                 IDM_BG_WINDOW_INPUT => {
                     let en = {
                         let mut cfg = ctx.state.config.lock().unwrap();
@@ -719,17 +760,53 @@ fn show_context_menu(ctx: &mut TrayCtx) {
                 PCWSTR(wide(&format!("Stop Sharing ({shared_title})")).as_ptr()),
             );
         }
-        let bg_flags = if ctx.state.keep_window_in_background.load(Ordering::Relaxed) {
-            MF_STRING | MF_CHECKED
+        if let Some(sec) = secondary_parking_monitor() {
+            let park_lbl = if sec.is_virtual {
+                format!("Park Shared Window on Virtual Display ({}x{})", sec.width, sec.height)
+            } else {
+                format!("Park Shared Window on 2nd Display ({}x{})", sec.width, sec.height)
+            };
+            let park_flags = if ctx.state.park_on_secondary_display.load(Ordering::Relaxed) {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(
+                menu,
+                park_flags,
+                IDM_PARK_SECONDARY,
+                PCWSTR(wide(&park_lbl).as_ptr()),
+            );
+            let fence_flags = if ctx.state.fence_parking_cursor.load(Ordering::Relaxed) {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(
+                menu,
+                fence_flags,
+                IDM_FENCE_CURSOR,
+                PCWSTR(wide("Keep PC Mouse off 2nd Display").as_ptr()),
+            );
         } else {
-            MF_STRING
-        };
-        let _ = AppendMenuW(
-            menu,
-            bg_flags,
-            IDM_BG_WINDOW_INPUT,
-            PCWSTR(wide("Keep Shared Window in Background").as_ptr()),
-        );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                IDM_PARK_SETUP_INFO,
+                PCWSTR(wide("2nd Display Parking (Not Detected — Setup...)").as_ptr()),
+            );
+            let bg_flags = if ctx.state.keep_window_in_background.load(Ordering::Relaxed) {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            };
+            let _ = AppendMenuW(
+                menu,
+                bg_flags,
+                IDM_BG_WINDOW_INPUT,
+                PCWSTR(wide("Experimental: Background Input (Single Display)").as_ptr()),
+            );
+        }
         let gm_flags = if ctx.state.game_mode.load(Ordering::Relaxed) {
             MF_STRING | MF_CHECKED
         } else {

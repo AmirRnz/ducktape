@@ -88,6 +88,11 @@ pub struct SharedCaptureState {
     pub pc_top: AtomicI32,
     pub pc_right: AtomicI32,
     pub pc_bottom: AtomicI32,
+    pub fence_active: AtomicBool,
+    pub fence_left: AtomicI32,
+    pub fence_top: AtomicI32,
+    pub fence_right: AtomicI32,
+    pub fence_bottom: AtomicI32,
 }
 
 impl SharedCaptureState {
@@ -106,6 +111,11 @@ impl SharedCaptureState {
             pc_top: AtomicI32::new(layout.server_rect.top),
             pc_right: AtomicI32::new(layout.server_rect.right),
             pc_bottom: AtomicI32::new(layout.server_rect.bottom),
+            fence_active: AtomicBool::new(false),
+            fence_left: AtomicI32::new(0),
+            fence_top: AtomicI32::new(0),
+            fence_right: AtomicI32::new(0),
+            fence_bottom: AtomicI32::new(0),
         }
     }
 
@@ -122,11 +132,34 @@ impl SharedCaptureState {
         self.pc_right.store(layout.server_rect.right, Ordering::Release);
         self.pc_bottom.store(layout.server_rect.bottom, Ordering::Release);
     }
+
+    /// Update the primary monitor rect dynamically if display topology changes.
+    pub fn set_primary_rect(&self, r: RECT) {
+        self.pc_left.store(r.left, Ordering::Release);
+        self.pc_top.store(r.top, Ordering::Release);
+        self.pc_right.store(r.right, Ordering::Release);
+        self.pc_bottom.store(r.bottom, Ordering::Release);
+    }
+
+    /// Enable or disable fencing the physical PC cursor off a headless secondary parking display.
+    /// Injected `SendInput` events for parked windows bypass the fence automatically.
+    pub fn set_parking_fence(&self, park_rect: Option<RECT>) {
+        if let Some(r) = park_rect {
+            self.fence_left.store(r.left, Ordering::Relaxed);
+            self.fence_top.store(r.top, Ordering::Relaxed);
+            self.fence_right.store(r.right, Ordering::Relaxed);
+            self.fence_bottom.store(r.bottom, Ordering::Relaxed);
+            self.fence_active.store(true, Ordering::Release);
+        } else {
+            self.fence_active.store(false, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub enum CaptureActionSignal {
     ShareActiveWindow,
+    ReturnedToLocal,
 }
 
 struct ThreadHookState {
@@ -292,6 +325,9 @@ fn transition_to_local(st: &mut ThreadHookState, return_x: i32, return_y: i32) {
         entry_x: 0,
         entry_y: 0,
     });
+    if let Some(cb) = st.on_signal.as_mut() {
+        cb(CaptureActionSignal::ReturnedToLocal);
+    }
 }
 
 fn handle_raw_motion(st: &mut ThreadHookState, dx: i32, dy: i32) {
@@ -554,6 +590,25 @@ unsafe extern "system" fn low_level_mouse_proc(
             let edge = MonitorEdge::from_u8(st.shared.edge_u8.load(Ordering::Relaxed))
                 .unwrap_or(MonitorEdge::Right);
 
+            let in_fence = st.shared.fence_active.load(Ordering::Acquire) && {
+                let fl = st.shared.fence_left.load(Ordering::Relaxed);
+                let ft = st.shared.fence_top.load(Ordering::Relaxed);
+                let fr = st.shared.fence_right.load(Ordering::Relaxed);
+                let fb = st.shared.fence_bottom.load(Ordering::Relaxed);
+                ms.pt.x >= fl && ms.pt.x < fr && ms.pt.y >= ft && ms.pt.y < fb
+            };
+
+            let clamp_to_primary = |st: &mut ThreadHookState, px: i32, py: i32| {
+                let cx = px.clamp(pl, pr - 1);
+                let cy = py.clamp(pt, pb - 1);
+                st.last_warp_ignore_x = cx;
+                st.last_warp_ignore_y = cy;
+                st.ignore_next_warp = true;
+                unsafe {
+                    let _ = SetCursorPos(cx, cy);
+                }
+            };
+
             let at_edge = match edge {
                 MonitorEdge::Right => {
                     ms.pt.x >= pr - 2 && ms.pt.y >= pt + dead && ms.pt.y <= pb - dead
@@ -585,11 +640,21 @@ unsafe extern "system" fn low_level_mouse_proc(
                 } else {
                     st.overshoot = 0;
                 }
+                if in_fence {
+                    clamp_to_primary(st, ms.pt.x, ms.pt.y);
+                    return true;
+                }
                 return false;
             }
 
             if at_edge {
-                st.overshoot += 2;
+                let step = match edge {
+                    MonitorEdge::Right => (ms.pt.x - (pr - 1)).max(2),
+                    MonitorEdge::Left => (pl - ms.pt.x).max(2),
+                    MonitorEdge::Bottom => (ms.pt.y - (pb - 1)).max(2),
+                    MonitorEdge::Top => (pt - ms.pt.y).max(2),
+                };
+                st.overshoot += step;
                 if st.overshoot >= resist {
                     let rw = st.shared.remote_w.load(Ordering::Relaxed).max(1);
                     let rh = st.shared.remote_h.load(Ordering::Relaxed).max(1);
@@ -608,8 +673,16 @@ unsafe extern "system" fn low_level_mouse_proc(
                     transition_to_remote(st, ex, ey);
                     return true;
                 }
+                if in_fence {
+                    clamp_to_primary(st, ms.pt.x, ms.pt.y);
+                    return true;
+                }
             } else {
                 st.overshoot = 0;
+                if in_fence {
+                    clamp_to_primary(st, ms.pt.x, ms.pt.y);
+                    return true;
+                }
             }
         }
         false

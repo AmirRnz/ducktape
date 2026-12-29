@@ -22,17 +22,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT,
     ChildWindowFromPointEx, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, EnumWindows,
-    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsChild, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, MSG, PM_REMOVE, PeekMessageW, PostMessageW, SW_RESTORE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetForegroundWindow, SetWindowPlacement, SetWindowPos, ShowWindow, SwitchToThisWindow,
-    WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_CHAR,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CHILD, WS_EX_TOOLWINDOW,
-    WindowFromPoint,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IsChild,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+    SW_RESTORE, SW_SHOWMAXIMIZED, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SetCursorPos, SetForegroundWindow, SetWindowPlacement,
+    SetWindowPos, ShowWindow, SwitchToThisWindow, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_CHILD,
+    WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::BOOL;
 
@@ -186,6 +186,204 @@ pub fn list_shareable_windows() -> Vec<(isize, String)> {
 pub fn is_window_alive_and_visible(hwnd_raw: isize) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
+}
+
+pub fn is_window_minimized(hwnd_raw: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsIconic(hwnd).as_bool() }
+}
+
+/// Detect UWP / WinUI hosted windows (e.g., Windows Calculator, Settings) whose CoreInput
+/// pipeline ignores classic Win32 `PostMessageW` mouse/keyboard messages and requires `SendInput`.
+pub fn is_uwp_app_window(hwnd_raw: isize) -> bool {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+        return false;
+    }
+    let cls = get_class_name(hwnd);
+    cls == "ApplicationFrameWindow" || cls == "Windows.UI.Core.CoreWindow"
+}
+
+pub fn get_foreground_app_hwnd() -> Option<isize> {
+    find_foreground_app_window().map(|(h, _, _)| h)
+}
+
+pub fn save_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).ok().map(|()| (pt.x, pt.y)) }
+}
+
+pub fn restore_cursor_pos(pos: (i32, i32)) {
+    unsafe {
+        let _ = SetCursorPos(pos.0, pos.1);
+    }
+}
+
+/// Return true if at least half of `win_rect`'s area lies inside `area`.
+pub fn is_rect_mostly_in(win_rect: RECT, area: RECT) -> bool {
+    let ww = i64::from((win_rect.right - win_rect.left).max(0));
+    let wh = i64::from((win_rect.bottom - win_rect.top).max(0));
+    let win_area = ww * wh;
+    if win_area == 0 {
+        return false;
+    }
+    let ix0 = win_rect.left.max(area.left);
+    let iy0 = win_rect.top.max(area.top);
+    let ix1 = win_rect.right.min(area.right);
+    let iy1 = win_rect.bottom.min(area.bottom);
+    let iw = i64::from((ix1 - ix0).max(0));
+    let ih = i64::from((iy1 - iy0).max(0));
+    (iw * ih) * 2 >= win_area
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedWindowPlacement {
+    pub hwnd: isize,
+    pub orig_normal_rect: RECT,
+    pub orig_ext_rect: RECT,
+    pub was_maximized: bool,
+    pub was_moved: bool,
+}
+
+fn place_window_at_ext_rect(hwnd: HWND, target_ext: RECT) -> bool {
+    unsafe {
+        let mut raw = RECT::default();
+        if GetWindowRect(hwnd, &mut raw).is_err() {
+            return false;
+        }
+        let ext = get_window_bounds(hwnd).unwrap_or(raw);
+        let pad_w = ((raw.right - raw.left) - (ext.right - ext.left)).max(0);
+        let pad_h = ((raw.bottom - raw.top) - (ext.bottom - ext.top)).max(0);
+        let pad_l = (ext.left - raw.left).max(0);
+        let pad_t = (ext.top - raw.top).max(0);
+
+        let vw = (target_ext.right - target_ext.left).max(240);
+        let vh = (target_ext.bottom - target_ext.top).max(180);
+        let nx = target_ext.left - pad_l;
+        let ny = target_ext.top - pad_t;
+        let nw = vw + pad_w;
+        let nh = vh + pad_h;
+        SetWindowPos(
+            hwnd,
+            None,
+            nx,
+            ny,
+            nw,
+            nh,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
+        .is_ok()
+    }
+}
+
+/// Move a shared window off the primary display onto a secondary parking display's work area,
+/// preserving its exact original placement so it can be restored cleanly when sharing ends.
+pub fn park_window_on_monitor(hwnd_raw: isize, park_work: RECT) -> Option<SavedWindowPlacement> {
+    let hwnd = HWND(hwnd_raw as *mut c_void);
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return None;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        let have_wp = GetWindowPlacement(hwnd, &mut wp).is_ok();
+        let was_maximized = IsZoomed(hwnd).as_bool();
+        let was_minimized = IsIconic(hwnd).as_bool();
+        let orig_normal_rect = if have_wp {
+            wp.rcNormalPosition
+        } else {
+            get_window_bounds(hwnd).unwrap_or(RECT {
+                left: 100,
+                top: 100,
+                right: 1060,
+                bottom: 740,
+            })
+        };
+        let orig_ext_rect = if was_minimized {
+            orig_normal_rect
+        } else {
+            get_window_bounds(hwnd).unwrap_or(orig_normal_rect)
+        };
+
+        if !was_minimized && is_rect_mostly_in(orig_ext_rect, park_work) {
+            return Some(SavedWindowPlacement {
+                hwnd: hwnd_raw,
+                orig_normal_rect,
+                orig_ext_rect,
+                was_maximized,
+                was_moved: false,
+            });
+        }
+
+        let park_w = (park_work.right - park_work.left).max(320);
+        let park_h = (park_work.bottom - park_work.top).max(240);
+        let cur_w = (orig_ext_rect.right - orig_ext_rect.left).clamp(240, park_w);
+        let cur_h = (orig_ext_rect.bottom - orig_ext_rect.top).clamp(180, park_h);
+        let target_ext = RECT {
+            left: park_work.left,
+            top: park_work.top,
+            right: park_work.left + cur_w,
+            bottom: park_work.top + cur_h,
+        };
+
+        if was_minimized || was_maximized {
+            if have_wp {
+                let mut park_wp = wp;
+                park_wp.rcNormalPosition = target_ext;
+                park_wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                let _ = SetWindowPlacement(hwnd, &park_wp);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+
+        let _ = place_window_at_ext_rect(hwnd, target_ext);
+        // Handle cross-DPI WM_DPICHANGED adjustments cleanly by re-verifying once.
+        if let Some(after) = get_window_bounds(hwnd)
+            && !is_rect_mostly_in(after, park_work)
+        {
+            let _ = place_window_at_ext_rect(hwnd, target_ext);
+        }
+
+        Some(SavedWindowPlacement {
+            hwnd: hwnd_raw,
+            orig_normal_rect,
+            orig_ext_rect,
+            was_maximized,
+            was_moved: true,
+        })
+    }
+}
+
+/// Return a window that DuckTape parked on a secondary display back to its original primary placement.
+pub fn restore_parked_window(saved: &SavedWindowPlacement) {
+    if !saved.was_moved {
+        return;
+    }
+    let hwnd = HWND(saved.hwnd as *mut c_void);
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+            wp.rcNormalPosition = saved.orig_normal_rect;
+            wp.showCmd = if saved.was_maximized {
+                SW_SHOWMAXIMIZED.0 as u32
+            } else {
+                SW_SHOWNOACTIVATE.0 as u32
+            };
+            let _ = SetWindowPlacement(hwnd, &wp);
+        }
+        if !saved.was_maximized {
+            let _ = place_window_at_ext_rect(hwnd, saved.orig_ext_rect);
+        }
+    }
 }
 
 pub fn is_window_foreground_or_owned(hwnd_raw: isize) -> bool {
@@ -452,7 +650,6 @@ const MK_CONTROL: usize = 0x0008;
 const MK_MBUTTON: usize = 0x0010;
 const MK_XBUTTON1: usize = 0x0020;
 const MK_XBUTTON2: usize = 0x0040;
-const WA_ACTIVE_U: usize = 1;
 
 #[inline]
 fn pack_point_lparam(x: i32, y: i32) -> LPARAM {
@@ -660,9 +857,6 @@ impl BackgroundWindowInput {
                     _ => return,
                 };
                 unsafe {
-                    // Logically activate and focus inside the target window without touching Z-order.
-                    let _ = PostMessageW(Some(root), WM_ACTIVATE, WPARAM(WA_ACTIVE_U), LPARAM(0));
-                    let _ = PostMessageW(Some(target), WM_SETFOCUS, WPARAM(0), LPARAM(0));
                     let _ = PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(mk), lp);
                     let _ = PostMessageW(Some(target), msg, WPARAM(wp), lp);
                 }
@@ -808,5 +1002,49 @@ impl BackgroundWindowInput {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_rect_mostly_in;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn rect_mostly_in_checks_half_area_overlap() {
+        let mon2 = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        let on_mon1 = RECT {
+            left: 100,
+            top: 100,
+            right: 1100,
+            bottom: 700,
+        };
+        let on_mon2 = RECT {
+            left: 1920,
+            top: 0,
+            right: 2920,
+            bottom: 600,
+        };
+        let mostly_mon2 = RECT {
+            left: 1720,
+            top: 0,
+            right: 2720,
+            bottom: 600,
+        };
+        let mostly_mon1 = RECT {
+            left: 1220,
+            top: 0,
+            right: 2220,
+            bottom: 600,
+        };
+        assert!(!is_rect_mostly_in(on_mon1, mon2));
+        assert!(is_rect_mostly_in(on_mon2, mon2));
+        assert!(is_rect_mostly_in(mostly_mon2, mon2));
+        assert!(!is_rect_mostly_in(mostly_mon1, mon2));
     }
 }

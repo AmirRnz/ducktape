@@ -75,6 +75,10 @@ pub struct AppConfig {
     #[serde(default = "default_true")]
     pub auto_connect: bool,
     #[serde(default = "default_true")]
+    pub park_on_secondary_display: bool,
+    #[serde(default = "default_true")]
+    pub fence_parking_cursor: bool,
+    #[serde(default)]
     pub keep_window_in_background: bool,
     pub paired_peers: Vec<PairedPeer>,
 }
@@ -125,7 +129,9 @@ impl AppConfig {
             peer_ip_override: String::new(),
             auto_start: false,
             auto_connect: true,
-            keep_window_in_background: true,
+            park_on_secondary_display: true,
+            fence_parking_cursor: true,
+            keep_window_in_background: false,
             paired_peers: Vec::new(),
         };
         let _ = cfg.save();

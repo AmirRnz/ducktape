@@ -25,14 +25,16 @@ use ducktape_protocol::{
     VIDEO_FLAG_KEYFRAME, VideoCodec,
 };
 use ducktape_video::CodecPreference;
-use ducktape_video::display::primary_monitor;
+use ducktape_video::display::{primary_monitor, secondary_parking_monitor};
 use ducktape_video::ducktile::{DuckTileDecoder, DuckTileEncoder, TileRect};
 use ducktape_video::mf_h264::{MfH264Decoder, probe_gpu_capabilities};
 use ducktape_video::renderer::{ProjectionViewer, ViewerEvent};
 use ducktape_video::watcher::{
-    BackgroundWindowInput, WindowDragWatcher, activate_window_for_input,
-    find_foreground_app_window, get_window_bounds_raw, get_window_text_raw,
-    is_window_alive_and_visible, is_window_foreground_or_owned, resize_window_to_size,
+    BackgroundWindowInput, SavedWindowPlacement, WindowDragWatcher, activate_window_for_input,
+    find_foreground_app_window, get_foreground_app_hwnd, get_window_bounds_raw,
+    get_window_text_raw, is_rect_mostly_in, is_uwp_app_window, is_window_alive_and_visible,
+    is_window_foreground_or_owned, is_window_minimized, park_window_on_monitor,
+    resize_window_to_size, restore_cursor_pos, restore_parked_window, save_cursor_pos,
 };
 use ducktape_video::window_capture::{WindowCaptureTick, WindowCapturer};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -93,7 +95,11 @@ pub struct SharedTelemetry {
     pub linked: AtomicBool,
     pub video_awake: AtomicBool,
     pub game_mode: AtomicBool,
+    pub park_on_secondary_display: AtomicBool,
+    pub fence_parking_cursor: AtomicBool,
     pub keep_window_in_background: AtomicBool,
+    pub shared_window_parked: AtomicBool,
+    pub returned_to_local_flag: AtomicBool,
     pub rtt_us: Arc<AtomicU32>,
     pub fps: AtomicU32,
     pub peer_name: Mutex<String>,
@@ -123,12 +129,18 @@ pub struct SharedTelemetry {
 impl SharedTelemetry {
     pub fn new(cfg: AppConfig) -> Arc<Self> {
         let game = cfg.game_mode_rel;
+        let park_sec = cfg.park_on_secondary_display;
+        let fence_cur = cfg.fence_parking_cursor;
         let bg_win = cfg.keep_window_in_background;
         Arc::new(Self {
             linked: AtomicBool::new(false),
             video_awake: AtomicBool::new(false),
             game_mode: AtomicBool::new(game),
+            park_on_secondary_display: AtomicBool::new(park_sec),
+            fence_parking_cursor: AtomicBool::new(fence_cur),
             keep_window_in_background: AtomicBool::new(bg_win),
+            shared_window_parked: AtomicBool::new(false),
+            returned_to_local_flag: AtomicBool::new(false),
             rtt_us: Arc::new(AtomicU32::new(0)),
             fps: AtomicU32::new(0),
             peer_name: Mutex::new(String::new()),
@@ -742,20 +754,12 @@ fn run_active_session(
 
     let mut worker_threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
     let mut capture_handle_opt = None;
+    let mut shared_cap_opt: Option<Arc<ducktape_input::capture::SharedCaptureState>> = None;
     let mut _wifi_guard = None;
     let mut viewer_wake_flag: Option<Arc<AtomicBool>> = None;
     let mut viewer_wake_event: Option<SignalEvent> = None;
     let shared_window: Arc<Mutex<Option<SharedWindow>>> = Arc::new(Mutex::new(None));
     let primary_mon = primary_monitor();
-    let server_work_rect = primary_mon
-        .as_ref()
-        .map(|m| m.work_rect)
-        .unwrap_or(RECT {
-            left: 0,
-            top: 0,
-            right: 1920,
-            bottom: 1040,
-        });
 
     if cfg.device_role() == DeviceRole::Server {
         let server_rect = primary_mon
@@ -783,8 +787,19 @@ fn run_active_session(
             CaptureActionSignal::ShareActiveWindow => {
                 state_sig.share_active_flag.store(true, Ordering::Release);
             }
+            CaptureActionSignal::ReturnedToLocal => {
+                state_sig
+                    .returned_to_local_flag
+                    .store(true, Ordering::Release);
+            }
         });
         let shared_cap = Arc::clone(&cap_handle.shared);
+        if state.fence_parking_cursor.load(Ordering::Relaxed)
+            && let Some(sec) = secondary_parking_monitor()
+        {
+            shared_cap.set_parking_fence(Some(sec.rect));
+        }
+        shared_cap_opt = Some(Arc::clone(&shared_cap));
         capture_handle_opt = Some(cap_handle);
         worker_threads.push(cap_thread);
 
@@ -971,6 +986,7 @@ fn run_active_session(
     let mut end_reason = "stream closed";
     let mut remote_win_injector = InputInjector::new();
     let mut bg_win_input = BackgroundWindowInput::new();
+    let mut saved_pc_fg_hwnd: Option<isize> = None;
 
     while !state.stop_flag.load(Ordering::Acquire)
         && !state.reload_flag.load(Ordering::Acquire)
@@ -988,6 +1004,24 @@ fn run_active_session(
             && let Some(ch) = &capture_handle_opt
         {
             ch.force_release_local();
+        }
+        if state.returned_to_local_flag.swap(false, Ordering::AcqRel)
+            && let Some(prev_fg) = saved_pc_fg_hwnd.take()
+        {
+            let parked_hwnd = shared_window
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|s| s.parked)
+                .map(|s| s.hwnd);
+            if let Some(sh) = parked_hwnd
+                && prev_fg != sh
+                && is_window_foreground_or_owned(sh)
+                && is_window_alive_and_visible(prev_fg)
+                && !is_window_minimized(prev_fg)
+            {
+                let _ = activate_window_for_input(prev_fg, None);
+            }
         }
         if last_ping.elapsed() >= Duration::from_secs(1) {
             last_ping = Instant::now();
@@ -1083,26 +1117,58 @@ fn run_active_session(
                                 let (ox, oy) = get_window_bounds_raw(s.hwnd)
                                     .map(|r| (r.left, r.top))
                                     .unwrap_or(s.origin);
-                                (s.hwnd, ox, oy)
+                                (s.hwnd, ox, oy, s.parked, s.work_rect)
                             })
                         });
-                        if let Some((hwnd, ox, oy)) = target {
-                            if state.keep_window_in_background.load(Ordering::Relaxed) {
+                        if let Some((hwnd, ox, oy, parked, park_work)) = target {
+                            // Parked windows on Display 2 always use real OS SendInput so 100% of apps
+                            // (UWP Calculator, Discord, right-click menus, drag-and-drop) work natively
+                            // while staying completely off the primary PC monitor.
+                            let use_bg_messages = !parked
+                                && state.keep_window_in_background.load(Ordering::Relaxed)
+                                && !is_uwp_app_window(hwnd);
+                            if use_bg_messages {
                                 bg_win_input.dispatch(hwnd, ox, oy, kind, x, y, param1, param2);
                                 continue;
                             }
+
+                            let is_remote_captured = shared_cap_opt
+                                .as_ref()
+                                .is_some_and(|c| c.capturing.load(Ordering::Relaxed));
+                            let mut remember_pc_fg = || {
+                                if parked
+                                    && !is_window_foreground_or_owned(hwnd)
+                                    && let Some(fg) = get_foreground_app_hwnd()
+                                    && fg != hwnd
+                                    && get_window_bounds_raw(fg)
+                                        .is_some_and(|r| !is_rect_mostly_in(r, park_work))
+                                {
+                                    saved_pc_fg_hwnd = Some(fg);
+                                }
+                            };
+
                             let sx = ox + x;
                             let sy = oy + y;
                             match kind {
                                 RWIN_INPUT_MOVE => {
-                                    if remote_win_injector.has_held_buttons()
-                                        || is_window_foreground_or_owned(hwnd)
-                                    {
+                                    let allow_move = if parked {
+                                        is_remote_captured || remote_win_injector.has_held_buttons()
+                                    } else {
+                                        remote_win_injector.has_held_buttons()
+                                            || is_window_foreground_or_owned(hwnd)
+                                    };
+                                    if allow_move {
                                         remote_win_injector
                                             .execute_batch(&[InjectCommand::MoveAbs { x: sx, y: sy }]);
                                     }
                                 }
                                 RWIN_INPUT_BTN_DOWN => {
+                                    let saved_cur = if parked && !is_remote_captured {
+                                        save_cursor_pos()
+                                    } else {
+                                        None
+                                    };
+                                    remember_pc_fg();
                                     let mut inj_x = sx;
                                     let mut inj_y = sy;
                                     if activate_window_for_input(hwnd, Some((sx, sy)))
@@ -1121,8 +1187,18 @@ fn run_active_session(
                                             abs: true,
                                         },
                                     ]);
+                                    if let Some(pos) = saved_cur
+                                        && !remote_win_injector.has_held_buttons()
+                                    {
+                                        restore_cursor_pos(pos);
+                                    }
                                 }
                                 RWIN_INPUT_BTN_UP => {
+                                    let saved_cur = if parked && !is_remote_captured {
+                                        save_cursor_pos()
+                                    } else {
+                                        None
+                                    };
                                     remote_win_injector.execute_batch(&[
                                         InjectCommand::MoveAbs { x: sx, y: sy },
                                         InjectCommand::MouseButton {
@@ -1133,8 +1209,17 @@ fn run_active_session(
                                             abs: true,
                                         },
                                     ]);
+                                    if let Some(pos) = saved_cur {
+                                        restore_cursor_pos(pos);
+                                    }
                                 }
                                 RWIN_INPUT_WHEEL | RWIN_INPUT_HWHEEL => {
+                                    let saved_cur = if parked && !is_remote_captured {
+                                        save_cursor_pos()
+                                    } else {
+                                        None
+                                    };
+                                    remember_pc_fg();
                                     let mut inj_x = sx;
                                     let mut inj_y = sy;
                                     if !is_window_foreground_or_owned(hwnd)
@@ -1151,8 +1236,12 @@ fn run_active_session(
                                             horizontal: kind == RWIN_INPUT_HWHEEL,
                                         },
                                     ]);
+                                    if let Some(pos) = saved_cur {
+                                        restore_cursor_pos(pos);
+                                    }
                                 }
                                 RWIN_INPUT_KEY_DOWN => {
+                                    remember_pc_fg();
                                     if !is_window_foreground_or_owned(hwnd) {
                                         let _ = activate_window_for_input(hwnd, None);
                                     }
@@ -1179,13 +1268,17 @@ fn run_active_session(
                     ControlMsg::RemoteWindowResize { width, height }
                         if cfg.device_role() == DeviceRole::Server =>
                     {
-                        let hwnd_opt = shared_window.lock().unwrap().as_ref().map(|s| s.hwnd);
-                        if let Some(hwnd) = hwnd_opt
+                        let target_opt = shared_window
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|s| (s.hwnd, s.work_rect));
+                        if let Some((hwnd, work_rect)) = target_opt
                             && resize_window_to_size(
                                 hwnd,
                                 i32::from(width),
                                 i32::from(height),
-                                server_work_rect,
+                                work_rect,
                             )
                         {
                             state.request_keyframe_flag.store(true, Ordering::Release);
@@ -1222,6 +1315,9 @@ fn run_active_session(
     if let Some(ev) = &viewer_wake_event {
         ev.notify();
     }
+    if let Some(sc) = &shared_cap_opt {
+        sc.set_parking_fence(None);
+    }
     if let Some(ch) = capture_handle_opt {
         ch.stop();
     }
@@ -1233,7 +1329,12 @@ fn run_active_session(
     }
     remote_win_injector.release_all();
     bg_win_input.reset();
-    *shared_window.lock().unwrap() = None;
+    if let Some(prev) = shared_window.lock().unwrap().take()
+        && let Some(saved) = prev.saved_placement
+    {
+        restore_parked_window(&saved);
+    }
+    state.shared_window_parked.store(false, Ordering::Release);
     *state.shared_window_title.lock().unwrap() = String::new();
     state.linked.store(false, Ordering::Release);
     state.video_awake.store(false, Ordering::Release);
@@ -1250,6 +1351,9 @@ struct SharedWindow {
     hwnd: isize,
     title: String,
     origin: (i32, i32),
+    work_rect: RECT,
+    parked: bool,
+    saved_placement: Option<SavedWindowPlacement>,
 }
 
 fn encode_window_update(
@@ -1320,6 +1424,7 @@ fn run_host_video_loop(
     let mut pending_kf = false;
     let mut refine_band: Option<(u8, Instant)> = None;
     let mut shared_started_at = Instant::now() - Duration::from_secs(1);
+    let mut last_mon_sync = Instant::now() - Duration::from_secs(5);
     let mut fps_count = 0u32;
     let mut fps_timer = Instant::now();
 
@@ -1333,11 +1438,15 @@ fn run_host_video_loop(
                         dims: &mut (u16, u16),
                         ref_band: &mut Option<(u8, Instant)>,
                         reason: Option<&str>| {
-        if let Some(s) = win_arc.lock().unwrap().take()
-            && let Some(why) = reason
-        {
-            log_event(&format!("{why}: {}", s.title));
+        if let Some(s) = win_arc.lock().unwrap().take() {
+            if let Some(saved) = s.saved_placement {
+                restore_parked_window(&saved);
+            }
+            if let Some(why) = reason {
+                log_event(&format!("{why}: {}", s.title));
+            }
         }
+        win_state.shared_window_parked.store(false, Ordering::Release);
         *win_state.shared_window_title.lock().unwrap() = String::new();
         *cap = None;
         *enc = None;
@@ -1354,6 +1463,19 @@ fn run_host_video_loop(
     };
 
     while !stop.load(Ordering::Acquire) {
+        if last_mon_sync.elapsed() >= Duration::from_secs(2) {
+            last_mon_sync = Instant::now();
+            if let Some(pm) = primary_monitor() {
+                shared_cap.set_primary_rect(pm.rect);
+            }
+            if state.fence_parking_cursor.load(Ordering::Relaxed)
+                && let Some(sec) = secondary_parking_monitor()
+            {
+                shared_cap.set_parking_fence(Some(sec.rect));
+            } else {
+                shared_cap.set_parking_fence(None);
+            }
+        }
         let cfg_snap = state.config.lock().unwrap().clone();
         if state.request_keyframe_flag.swap(false, Ordering::AcqRel) {
             pending_kf = true;
@@ -1418,14 +1540,56 @@ fn run_host_video_loop(
             } else {
                 raw_title
             };
+
+            // Return any previously parked window before switching to a new shared window,
+            // while preserving original Monitor-1 placement if re-sharing the same parked window.
+            let mut existing_saved: Option<SavedWindowPlacement> = None;
+            if let Some(prev) = shared_window.lock().unwrap().take() {
+                if prev.hwnd == hwnd {
+                    existing_saved = prev.saved_placement;
+                } else if let Some(saved) = prev.saved_placement {
+                    restore_parked_window(&saved);
+                }
+            }
+
+            let primary_work = primary_monitor()
+                .map(|m| m.work_rect)
+                .unwrap_or(RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1040,
+                });
+            let (parked, work_rect, saved_placement, mode_tag) =
+                if state.park_on_secondary_display.load(Ordering::Relaxed)
+                    && let Some(sec) = secondary_parking_monitor()
+                {
+                    if state.fence_parking_cursor.load(Ordering::Relaxed) {
+                        shared_cap.set_parking_fence(Some(sec.rect));
+                    }
+                    let new_saved = park_window_on_monitor(hwnd, sec.work_rect);
+                    let saved = existing_saved.filter(|s| s.was_moved).or(new_saved);
+                    let tag = if sec.is_virtual {
+                        "Parked / Virtual Display"
+                    } else {
+                        "Parked / 2nd Display"
+                    };
+                    (true, sec.work_rect, saved, tag)
+                } else {
+                    if let Some(saved) = existing_saved {
+                        restore_parked_window(&saved);
+                    }
+                    (false, primary_work, None, "Primary Display")
+                };
+
             match WindowCapturer::new(hwnd) {
                 Ok(cap) => {
                     let backend = cap.backend_name();
                     let bounds = get_window_bounds_raw(hwnd).unwrap_or(RECT {
-                        left: 0,
-                        top: 0,
-                        right: 800,
-                        bottom: 600,
+                        left: work_rect.left,
+                        top: work_rect.top,
+                        right: work_rect.left + 800,
+                        bottom: work_rect.top + 600,
                     });
                     let init_w = (bounds.right - bounds.left).clamp(240, 3840) as u16;
                     let init_h = (bounds.bottom - bounds.top).clamp(180, 2160) as u16;
@@ -1433,7 +1597,11 @@ fn run_host_video_loop(
                         hwnd,
                         title: clean_title.clone(),
                         origin: (bounds.left, bounds.top),
+                        work_rect,
+                        parked,
+                        saved_placement,
                     });
+                    state.shared_window_parked.store(parked, Ordering::Release);
                     *state.shared_window_title.lock().unwrap() = clean_title.clone();
                     capturer = Some(cap);
                     tile_enc = Some(DuckTileEncoder::new(init_w, init_h));
@@ -1454,10 +1622,14 @@ fn run_host_video_loop(
                         },
                     );
                     log_event(&format!(
-                        "Sharing window ({backend}): {clean_title} ({init_w}x{init_h})"
+                        "Sharing window ({backend} | {mode_tag}): {clean_title} ({init_w}x{init_h})"
                     ));
                 }
                 Err(e) => {
+                    if let Some(saved) = saved_placement {
+                        restore_parked_window(&saved);
+                    }
+                    state.shared_window_parked.store(false, Ordering::Release);
                     log_event(&format!("Window capture init failed for {clean_title}: {e}"));
                 }
             }

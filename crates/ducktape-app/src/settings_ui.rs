@@ -6,7 +6,7 @@ use crate::os_setup::{
 use ducktape_crypto::generate_pairing_pin;
 use ducktape_protocol::MonitorEdge;
 use ducktape_video::CodecPreference;
-use ducktape_video::display::primary_monitor;
+use ducktape_video::display::{primary_monitor, secondary_parking_monitor};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -253,12 +253,20 @@ fn peers_from_cfg(cfg: &AppConfig) -> Vec<PeerUiRow> {
 }
 
 fn detect_display_label() -> String {
-    match primary_monitor() {
-        Some(m) => format!(
-            "Primary {}x{} @ {}Hz · Zero-Driver App Sharing",
-            m.width, m.height, m.refresh_hz
+    match (primary_monitor(), secondary_parking_monitor()) {
+        (Some(p), Some(s)) if s.is_virtual => format!(
+            "Primary {}x{} · Virtual Parking Ready ({}x{})",
+            p.width, p.height, s.width, s.height
         ),
-        None => "Zero-Driver App Window Sharing".into(),
+        (Some(p), Some(s)) => format!(
+            "Primary {}x{} · 2nd Display Parking Ready ({}x{})",
+            p.width, p.height, s.width, s.height
+        ),
+        (Some(p), None) => format!(
+            "Primary {}x{} @ {}Hz · Single Display",
+            p.width, p.height, p.refresh_hz
+        ),
+        _ => "App Window Sharing Ready".into(),
     }
 }
 
@@ -920,7 +928,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            &format!("v0.4.2  ·  Device ID {}", st.fingerprint),
+            &format!("v0.5.0  ·  Device ID {}", st.fingerprint),
             D2D_RECT_F {
                 left: 86.0,
                 top: 44.0,
@@ -1994,6 +2002,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_TIMER if wparam.0 == TIMER_STATUS => {
             let status_res = send_ipc_command("GET_STATUS");
             let peers_res = send_ipc_command("GET_PEERS").map(|s| parse_peers_ipc(&s));
+            let disp_lbl = detect_display_label();
             UI_STATE.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut()
                     && let Some(st) = b.as_mut()
@@ -2004,6 +2013,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     if let Ok(list) = peers_res {
                         st.peers = list;
                     }
+                    st.display_label = disp_lbl;
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
