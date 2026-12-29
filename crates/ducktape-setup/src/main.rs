@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use ducktape_video::display::detach_virtual_display;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::env;
@@ -8,7 +9,13 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Devices::DeviceAndDriverInstallation::{
+    DICD_GENERATE_ID, DIF_REGISTERDEVICE, DIF_REMOVE, DIGCF_PRESENT, SP_DEVINFO_DATA, SPDRP_HARDWAREID,
+    SetupDiCallClassInstaller, SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoW,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceRegistryPropertyW, SetupDiSetDeviceRegistryPropertyW,
+};
+use windows::Win32::Foundation::{FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
@@ -36,7 +43,7 @@ use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
 };
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD, REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
     RegSetValueExW,
@@ -60,7 +67,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE,
     WNDCLASSW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
-use windows::core::{Interface, PCWSTR};
+use windows::core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 use windows_numerics::Vector2;
 
 fn pt2(x: f32, y: f32) -> Vector2 {
@@ -68,7 +75,9 @@ fn pt2(x: f32, y: f32) -> Vector2 {
 }
 
 static PAYLOAD_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ducktape.exe.lz4"));
+static VDD_BUNDLE_LZ4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vdd_bundle.lz4"));
 static LICENSE_TXT: &[u8] = include_bytes!("../../../LICENSE");
+static THIRD_PARTY_LICENSES_TXT: &[u8] = include_bytes!("../../../THIRD_PARTY_LICENSES.md");
 static OPTIMIZE_WIFI_PS1: &[u8] = include_bytes!("../../../scripts/optimize-wifi.ps1");
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -84,10 +93,16 @@ const HIT_ROLE_CLIENT: u32 = 2;
 const HIT_CHK_FIREWALL: u32 = 3;
 const HIT_CHK_AUTOSTART: u32 = 4;
 const HIT_CHK_SHORTCUTS: u32 = 5;
+const HIT_CHK_VDD: u32 = 6;
 const HIT_CHK_WIFI: u32 = 7;
 const HIT_BTN_UNINSTALL: u32 = 8;
 const HIT_BTN_CANCEL: u32 = 9;
 const HIT_BTN_INSTALL: u32 = 10;
+
+const DISPLAY_CLASS_GUID: GUID = GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
+const VDD_DIR_PATH: &str = r"C:\VirtualDisplayDriver";
+const VDD_HWID: &str = r"Root\MttVDD";
+const VDD_MANAGED_FLAG: &str = "vdd_managed.flag";
 
 #[derive(Clone, Copy)]
 struct HitZone {
@@ -99,6 +114,7 @@ struct HitZone {
 struct InstallConfig {
     install_dir: PathBuf,
     is_server: bool,
+    install_vdd: bool,
     firewall: bool,
     autostart: bool,
     shortcuts: bool,
@@ -115,6 +131,7 @@ impl InstallConfig {
         Self {
             install_dir: default_install_dir(),
             is_server: true,
+            install_vdd: true,
             firewall: true,
             autostart: true,
             shortcuts: true,
@@ -146,6 +163,7 @@ struct SetupUiState {
     scale: f32,
     already_installed: bool,
     is_server: bool,
+    opt_vdd: bool,
     opt_firewall: bool,
     opt_autostart: bool,
     opt_shortcuts: bool,
@@ -319,7 +337,7 @@ fn write_uninstall_registry(
         };
 
         set_sz("DisplayName", "DuckTape (Software KVM & App Window Sharing)");
-        set_sz("DisplayVersion", "0.5.0");
+        set_sz("DisplayVersion", "0.6.0");
         set_sz("Publisher", "AmirRnz");
         set_sz("URLInfoAbout", "https://github.com/AmirRnz/ducktape");
         set_sz("DisplayIcon", &exe.to_string_lossy());
@@ -335,6 +353,275 @@ fn write_uninstall_registry(
         let _ = RegCloseKey(hk);
     }
     Ok(())
+}
+
+fn unpack_vdd_bundle(lz4_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if lz4_bytes.is_empty() {
+        return Err("Virtual Display Driver bundle not embedded in this build".into());
+    }
+    let raw = lz4_flex::decompress_size_prepended(lz4_bytes)
+        .map_err(|e| format!("Decompress VDD bundle: {e}"))?;
+    if raw.len() < 4 {
+        return Err("Corrupt VDD bundle header".into());
+    }
+    let count = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let mut off = 4usize;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        if off + 2 > raw.len() {
+            return Err("Truncated VDD filename length".into());
+        }
+        let nlen = u16::from_le_bytes(raw[off..off + 2].try_into().unwrap()) as usize;
+        off += 2;
+        if off + nlen + 4 > raw.len() {
+            return Err("Truncated VDD entry header".into());
+        }
+        let name = std::str::from_utf8(&raw[off..off + nlen])
+            .map_err(|_| "Invalid UTF-8 in VDD bundle")?
+            .to_string();
+        off += nlen;
+        let dlen = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if off + dlen > raw.len() {
+            return Err("Truncated VDD file payload".into());
+        }
+        out.push((name, raw[off..off + dlen].to_vec()));
+        off += dlen;
+    }
+    Ok(out)
+}
+
+fn call_update_driver_for_pnp(hwid: &str, inf_path: &Path) -> Result<(), String> {
+    type UpdateDriverFn = unsafe extern "system" fn(
+        hwnd_parent: HWND,
+        hardware_id: PCWSTR,
+        full_inf_path: PCWSTR,
+        install_flags: u32,
+        reboot_required: *mut BOOL,
+    ) -> BOOL;
+
+    let dll_w = wide("newdev.dll");
+    let hmod = unsafe { LoadLibraryW(PCWSTR(dll_w.as_ptr())) }
+        .map_err(|e| format!("LoadLibraryW(newdev.dll): {e}"))?;
+    let proc = unsafe {
+        GetProcAddress(
+            hmod,
+            PCSTR(c"UpdateDriverForPlugAndPlayDevicesW".as_ptr().cast()),
+        )
+    };
+    let res = if let Some(p) = proc {
+        let func: UpdateDriverFn = unsafe { std::mem::transmute(p) };
+        let hwid_w = wide(hwid);
+        let inf_w = wide(&inf_path.to_string_lossy());
+        let mut reboot = BOOL(0);
+        let ok = unsafe {
+            func(
+                HWND::default(),
+                PCWSTR(hwid_w.as_ptr()),
+                PCWSTR(inf_w.as_ptr()),
+                1, // INSTALLFLAG_FORCE
+                &mut reboot,
+            )
+        };
+        if ok.as_bool() {
+            Ok(())
+        } else {
+            Err(format!(
+                "UpdateDriverForPlugAndPlayDevicesW failed ({})",
+                std::io::Error::last_os_error()
+            ))
+        }
+    } else {
+        Err("UpdateDriverForPlugAndPlayDevicesW export not found".into())
+    };
+    unsafe {
+        let _ = FreeLibrary(hmod);
+    }
+    res
+}
+
+fn has_mttvdd_device() -> bool {
+    let Ok(hset) = (unsafe {
+        SetupDiGetClassDevsW(Some(&DISPLAY_CLASS_GUID), PCWSTR::null(), None, DIGCF_PRESENT)
+    }) else {
+        return false;
+    };
+    let mut found = false;
+    let mut idx = 0u32;
+    let mut buf = vec![0u8; 512];
+    loop {
+        let mut dev = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        if unsafe { SetupDiEnumDeviceInfo(hset, idx, &mut dev) }.is_err() {
+            break;
+        }
+        let mut req = 0u32;
+        if unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                hset,
+                &dev,
+                SPDRP_HARDWAREID,
+                None,
+                Some(&mut buf),
+                Some(&mut req),
+            )
+        }
+        .is_ok()
+        {
+            let words = (req as usize / 2).min(buf.len() / 2);
+            let mut u16s = Vec::with_capacity(words);
+            for chunk in buf[..words * 2].as_chunks::<2>().0 {
+                u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+            let txt = String::from_utf16_lossy(&u16s).to_ascii_lowercase();
+            if txt.contains("mttvdd") {
+                found = true;
+                break;
+            }
+        }
+        idx += 1;
+    }
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(hset);
+    }
+    found
+}
+
+fn create_mttvdd_root_device() -> Result<(), String> {
+    let hset = unsafe { SetupDiCreateDeviceInfoList(Some(&DISPLAY_CLASS_GUID), None) }
+        .map_err(|e| format!("SetupDiCreateDeviceInfoList: {e}"))?;
+    let res = (|| -> Result<(), String> {
+        let mut dev = SP_DEVINFO_DATA {
+            cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+            ..Default::default()
+        };
+        let cls_w = wide("Display");
+        let desc_w = wide("Virtual Display Driver");
+        unsafe {
+            SetupDiCreateDeviceInfoW(
+                hset,
+                PCWSTR(cls_w.as_ptr()),
+                &DISPLAY_CLASS_GUID,
+                PCWSTR(desc_w.as_ptr()),
+                None,
+                DICD_GENERATE_ID,
+                Some(&mut dev),
+            )
+        }
+        .map_err(|e| format!("SetupDiCreateDeviceInfoW: {e}"))?;
+
+        let mut hwid_u16: Vec<u16> = VDD_HWID.encode_utf16().collect();
+        hwid_u16.push(0);
+        hwid_u16.push(0);
+        let hwid_bytes: Vec<u8> = hwid_u16.iter().flat_map(|w| w.to_le_bytes()).collect();
+        unsafe {
+            SetupDiSetDeviceRegistryPropertyW(
+                hset,
+                &mut dev,
+                SPDRP_HARDWAREID,
+                Some(&hwid_bytes),
+            )
+        }
+        .map_err(|e| format!("SetupDiSetDeviceRegistryPropertyW: {e}"))?;
+
+        unsafe { SetupDiCallClassInstaller(DIF_REGISTERDEVICE, hset, Some(&dev)) }
+            .map_err(|e| format!("SetupDiCallClassInstaller(DIF_REGISTERDEVICE): {e}"))?;
+        Ok(())
+    })();
+    unsafe {
+        let _ = SetupDiDestroyDeviceInfoList(hset);
+    }
+    res
+}
+
+fn install_virtual_display_driver(install_dir: &Path) -> Result<(), String> {
+    let files = unpack_vdd_bundle(VDD_BUNDLE_LZ4)?;
+    let vdd_dir = Path::new(VDD_DIR_PATH);
+    fs::create_dir_all(vdd_dir).map_err(|e| format!("Create {}: {e}", vdd_dir.display()))?;
+    for (name, data) in &files {
+        let dst = vdd_dir.join(name);
+        if name.eq_ignore_ascii_case("vdd_settings.xml") && dst.exists() {
+            continue;
+        }
+        write_with_retry(&dst, data)?;
+    }
+
+    let inf_path = vdd_dir.join("MttVDD.inf");
+    let _ = Command::new("pnputil.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/add-driver", &inf_path.to_string_lossy()])
+        .output();
+
+    let already_present = has_mttvdd_device();
+    if !already_present {
+        create_mttvdd_root_device()?;
+    }
+    call_update_driver_for_pnp(VDD_HWID, &inf_path)?;
+
+    if !already_present {
+        let _ = fs::write(install_dir.join(VDD_MANAGED_FLAG), b"1");
+    }
+
+    // Wait briefly for Windows PnP enumeration, then detach so the user stays in pure
+    // single-monitor mode until they actually share a window.
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let _ = detach_virtual_display();
+    Ok(())
+}
+
+fn uninstall_virtual_display_driver(install_dir: &Path) {
+    let flag = install_dir.join(VDD_MANAGED_FLAG);
+    if !flag.exists() {
+        return;
+    }
+    let _ = detach_virtual_display();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    if let Ok(hset) = unsafe {
+        SetupDiGetClassDevsW(Some(&DISPLAY_CLASS_GUID), PCWSTR::null(), None, DIGCF_PRESENT)
+    } {
+        let mut idx = 0u32;
+        let mut buf = vec![0u8; 512];
+        loop {
+            let mut dev = SP_DEVINFO_DATA {
+                cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32,
+                ..Default::default()
+            };
+            if unsafe { SetupDiEnumDeviceInfo(hset, idx, &mut dev) }.is_err() {
+                break;
+            }
+            let mut req = 0u32;
+            if unsafe {
+                SetupDiGetDeviceRegistryPropertyW(
+                    hset,
+                    &dev,
+                    SPDRP_HARDWAREID,
+                    None,
+                    Some(&mut buf),
+                    Some(&mut req),
+                )
+            }
+            .is_ok()
+            {
+                let words = (req as usize / 2).min(buf.len() / 2);
+                let mut u16s = Vec::with_capacity(words);
+                for chunk in buf[..words * 2].as_chunks::<2>().0 {
+                    u16s.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+                }
+                let txt = String::from_utf16_lossy(&u16s).to_ascii_lowercase();
+                if txt.contains("mttvdd") {
+                    let _ = unsafe { SetupDiCallClassInstaller(DIF_REMOVE, hset, Some(&dev)) };
+                }
+            }
+            idx += 1;
+        }
+        unsafe {
+            let _ = SetupDiDestroyDeviceInfoList(hset);
+        }
+    }
+    let _ = fs::remove_dir_all(VDD_DIR_PATH);
+    let _ = fs::remove_file(flag);
 }
 
 fn install_with_payload(
@@ -355,18 +642,28 @@ fn install_with_payload(
     let mut warnings = Vec::new();
 
     if cfg.stop_running {
-        on_progress(20, "Stopping any running DuckTape instance...");
+        on_progress(18, "Stopping any running DuckTape instance...");
         stop_running_ducktape(dir);
     }
 
-    on_progress(40, &format!("Installing files to {}...", dir.display()));
+    on_progress(34, &format!("Installing files to {}...", dir.display()));
     fs::create_dir_all(&scripts_dir).map_err(|e| format!("Create install directory: {e}"))?;
     write_with_retry(&exe, raw_exe)?;
     fs::write(dir.join("LICENSE"), LICENSE_TXT).map_err(|e| format!("Write LICENSE: {e}"))?;
+    let _ = fs::write(dir.join("THIRD_PARTY_LICENSES.md"), THIRD_PARTY_LICENSES_TXT);
     let _ = fs::remove_file(scripts_dir.join("install-vdd.ps1"));
     fs::write(scripts_dir.join("optimize-wifi.ps1"), OPTIMIZE_WIFI_PS1)
         .map_err(|e| format!("Write optimize-wifi.ps1: {e}"))?;
     let _ = fs::remove_file(scripts_dir.join("optimize-wifi-laptop.ps1"));
+
+    if cfg.is_server && cfg.install_vdd && !VDD_BUNDLE_LZ4.is_empty() {
+        on_progress(46, "Installing signed Virtual Display Driver (on-demand)...");
+        if let Err(e) = install_virtual_display_driver(dir) {
+            warnings.push(format!(
+                "Virtual Display Driver skipped ({e}); DuckTape still works in standard mode."
+            ));
+        }
+    }
 
     if cfg.copy_uninstaller
         && let Ok(self_exe) = env::current_exe()
@@ -529,6 +826,7 @@ fn perform_uninstall(dir: &Path, silent: bool, manage_system: bool) -> bool {
     let exe = dir.join("ducktape.exe");
     if manage_system {
         stop_running_ducktape(dir);
+        uninstall_virtual_display_driver(dir);
         if exe.exists() {
             let _ = Command::new(&exe)
                 .creation_flags(CREATE_NO_WINDOW)
@@ -817,7 +1115,7 @@ fn render_setup_ui(st: &mut SetupUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            "v0.5.0  ·  MIT Open Source  ·  Windows x64",
+            "v0.6.0  ·  MIT Open Source  ·  Windows x64",
             D2D_RECT_F {
                 left: 90.0,
                 top: 46.0,
@@ -964,6 +1262,12 @@ fn render_setup_ui(st: &mut SetupUiState) {
 
         let options = [
             (
+                HIT_CHK_VDD,
+                st.is_server && st.opt_vdd,
+                st.is_server,
+                "Install Virtual Display Driver (on-demand hidden 2nd display)",
+            ),
+            (
                 HIT_CHK_FIREWALL,
                 st.opt_firewall,
                 true,
@@ -990,7 +1294,7 @@ fn render_setup_ui(st: &mut SetupUiState) {
         ];
 
         for (idx, (oid, checked, enabled, label)) in options.iter().enumerate() {
-            let y0 = 254.0 + (idx as f32) * 32.0;
+            let y0 = 248.0 + (idx as f32) * 27.0;
             let row = D2D_RECT_F {
                 left: 32.0,
                 top: y0,
@@ -1358,6 +1662,7 @@ fn run_gui_installer(smoke_mode: bool) -> Result<(), String> {
             scale,
             already_installed,
             is_server: true,
+            opt_vdd: true,
             opt_firewall: true,
             opt_autostart: true,
             opt_shortcuts: true,
@@ -1573,6 +1878,13 @@ unsafe extern "system" fn setup_wnd_proc(
                         repaint = true;
                         None
                     }
+                    HIT_CHK_VDD => {
+                        if st.is_server {
+                            st.opt_vdd = !st.opt_vdd;
+                            repaint = true;
+                        }
+                        None
+                    }
                     HIT_CHK_FIREWALL => {
                         st.opt_firewall = !st.opt_firewall;
                         repaint = true;
@@ -1602,6 +1914,7 @@ unsafe extern "system" fn setup_wnd_proc(
                         repaint = true;
                         let mut cfg = InstallConfig::interactive_default();
                         cfg.is_server = st.is_server;
+                        cfg.install_vdd = st.is_server && st.opt_vdd;
                         cfg.firewall = st.opt_firewall;
                         cfg.autostart = st.opt_autostart;
                         cfg.shortcuts = st.opt_shortcuts;
@@ -1637,6 +1950,7 @@ unsafe extern "system" fn setup_wnd_proc(
                     st.status_text = "Starting installation...".into();
                     let mut cfg = InstallConfig::interactive_default();
                     cfg.is_server = st.is_server;
+                    cfg.install_vdd = st.is_server && st.opt_vdd;
                     cfg.firewall = st.opt_firewall;
                     cfg.autostart = st.opt_autostart;
                     cfg.shortcuts = st.opt_shortcuts;
@@ -1811,10 +2125,15 @@ fn main() {
                 h.update(&raw);
                 let digest = h.finalize();
                 let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+                let vdd_info = match unpack_vdd_bundle(VDD_BUNDLE_LZ4) {
+                    Ok(files) => format!("vdd_files={} ({} bytes lz4)", files.len(), VDD_BUNDLE_LZ4.len()),
+                    Err(_) => "vdd_files=0".to_string(),
+                };
                 println!(
-                    "OK: payload_lz4={} bytes -> ducktape.exe={} bytes | sha256={}",
+                    "OK: payload_lz4={} bytes -> ducktape.exe={} bytes | {} | sha256={}",
                     PAYLOAD_LZ4.len(),
                     raw.len(),
+                    vdd_info,
                     hex
                 );
                 return;
@@ -1855,6 +2174,9 @@ fn main() {
         }
         if let Some(role) = parse_arg_value(&args, "--role") {
             cfg.is_server = !role.eq_ignore_ascii_case("client");
+        }
+        if !cfg.is_server || has_flag(&args, "--no-vdd") {
+            cfg.install_vdd = false;
         }
         if has_flag(&args, "--no-firewall") {
             cfg.firewall = false;
@@ -1926,6 +2248,30 @@ mod tests {
     }
 
     #[test]
+    fn vdd_bundle_pack_and_unpack_roundtrip() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        for (name, body) in [("MttVDD.inf", b"inf-data".as_slice()), ("MttVDD.dll", b"dll-bytes".as_slice())] {
+            raw.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            raw.extend_from_slice(name.as_bytes());
+            raw.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            raw.extend_from_slice(body);
+        }
+        let lz4 = lz4_flex::compress_prepend_size(&raw);
+        let unpacked = unpack_vdd_bundle(&lz4).expect("unpack synthetic bundle");
+        assert_eq!(unpacked.len(), 2);
+        assert_eq!(unpacked[0], ("MttVDD.inf".to_string(), b"inf-data".to_vec()));
+        assert_eq!(unpacked[1], ("MttVDD.dll".to_string(), b"dll-bytes".to_vec()));
+
+        if !VDD_BUNDLE_LZ4.is_empty() {
+            let embedded = unpack_vdd_bundle(VDD_BUNDLE_LZ4).expect("unpack embedded VDD bundle");
+            assert_eq!(embedded.len(), 4);
+            assert!(embedded.iter().any(|(n, d)| n == "MttVDD.inf" && !d.is_empty()));
+            assert!(embedded.iter().any(|(n, d)| n == "MttVDD.dll" && !d.is_empty()));
+        }
+    }
+
+    #[test]
     fn silent_install_and_cleanup_in_temp_dir() {
         let temp_dir = env::temp_dir().join(format!("ducktape_setup_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&temp_dir);
@@ -1933,6 +2279,7 @@ mod tests {
         let cfg = InstallConfig {
             install_dir: temp_dir.clone(),
             is_server: true,
+            install_vdd: false,
             firewall: false,
             autostart: false,
             shortcuts: false,

@@ -32,8 +32,13 @@ fn main() {
     println!("cargo:rerun-if-changed={}", root.join("LICENSE").display());
     println!(
         "cargo:rerun-if-changed={}",
+        root.join("THIRD_PARTY_LICENSES.md").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         root.join("scripts").join("optimize-wifi.ps1").display()
     );
+    println!("cargo:rerun-if-env-changed=DUCKTAPE_VDD_DIR");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
@@ -67,6 +72,34 @@ fn main() {
             "cargo:warning=ducktape.exe not built yet; embedding placeholder payload (build ducktape-app --release first)"
         );
         fs::write(&compressed_out, b"").expect("write placeholder payload");
+    }
+
+    // Pack the 4 signed MIT Virtual Display Driver files into vdd_bundle.lz4 if available.
+    // Format: [u32 file_count] + for each file: [u16 name_len][name_utf8][u32 data_len][data]
+    let vdd_dir = env::var_os("DUCKTAPE_VDD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| target_base.join("vdd_26.12.3"));
+    let vdd_files = ["MttVDD.cat", "MttVDD.dll", "MttVDD.inf", "vdd_settings.xml"];
+    for f in &vdd_files {
+        println!("cargo:rerun-if-changed={}", vdd_dir.join(f).display());
+    }
+    let vdd_bundle_out = out_dir.join("vdd_bundle.lz4");
+    let all_vdd_present = vdd_files.iter().all(|f| vdd_dir.join(f).exists());
+    if all_vdd_present {
+        let mut raw_bundle = Vec::with_capacity(512 * 1024);
+        raw_bundle.extend_from_slice(&(vdd_files.len() as u32).to_le_bytes());
+        for f in &vdd_files {
+            let name_bytes = f.as_bytes();
+            let data = fs::read(vdd_dir.join(f)).expect("read VDD file");
+            raw_bundle.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            raw_bundle.extend_from_slice(name_bytes);
+            raw_bundle.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            raw_bundle.extend_from_slice(&data);
+        }
+        let lz4 = lz4_flex::compress_prepend_size(&raw_bundle);
+        fs::write(&vdd_bundle_out, lz4).expect("write vdd_bundle.lz4");
+    } else {
+        fs::write(&vdd_bundle_out, b"").expect("write empty vdd_bundle.lz4 placeholder");
     }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {

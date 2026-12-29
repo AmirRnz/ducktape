@@ -4,13 +4,20 @@ use crate::os_setup::{
     spawn_ipc_server, uninstall_autostart_easy,
 };
 use ducktape_crypto::generate_pairing_pin;
-use ducktape_video::display::secondary_parking_monitor;
+use ducktape_video::display::{
+    VirtualDisplayStatus, secondary_parking_monitor, virtual_display_status,
+};
 use ducktape_video::watcher::list_shareable_windows;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    HPOWERNOTIFY, POWERBROADCAST_SETTING, RegisterPowerSettingNotification,
+    UnregisterPowerSettingNotification,
+};
+use windows::Win32::System::SystemServices::GUID_CONSOLE_DISPLAY_STATE;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -20,10 +27,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, GetClassNameW, GetCursorPos, HICON, IMAGE_ICON, LR_DEFAULTSIZE,
     LR_SHARED, LoadImageW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MF_CHECKED, MF_GRAYED,
     MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, MessageBoxW, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_LBUTTONDBLCLK, WM_NULL,
-    WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
+    PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
+    REGISTER_NOTIFICATION_FLAGS, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_NULL, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -42,10 +50,10 @@ const IDM_RELEASE_INPUT: usize = 1010;
 const IDM_DISCONNECT: usize = 1011;
 const IDM_AUTO_CONNECT: usize = 1012;
 const IDM_STOP_SHARE: usize = 1015;
-const IDM_BG_WINDOW_INPUT: usize = 1016;
 const IDM_PARK_SECONDARY: usize = 1017;
 const IDM_FENCE_CURSOR: usize = 1018;
 const IDM_PARK_SETUP_INFO: usize = 1019;
+const IDM_RESCUE_WINDOWS: usize = 1020;
 const IDM_CONNECT_PEER_BASE: usize = 1200;
 const IDM_SHARE_WIN_BASE: usize = 1300;
 const IDM_EXIT: usize = 1099;
@@ -55,6 +63,7 @@ struct TrayCtx {
     hwnd: HWND,
     nid: NOTIFYICONDATAW,
     wm_taskbar_created: u32,
+    power_notify: Option<HPOWERNOTIFY>,
     menu_peer_ids: Vec<String>,
     menu_share_hwnds: Vec<isize>,
 }
@@ -277,6 +286,10 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
                 ipc_state.stop_share_flag.store(true, Ordering::Release);
                 "OK".into()
             }
+            "RESCUE_WINDOWS" => {
+                ipc_state.rescue_vdd_flag.store(true, Ordering::Release);
+                "OK".into()
+            }
             "RELEASE" => {
                 ipc_state.force_release_flag.store(true, Ordering::Release);
                 "OK".into()
@@ -326,11 +339,20 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
 
     let wm_taskbar_created =
         unsafe { RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())) };
+    let power_notify = unsafe {
+        RegisterPowerSettingNotification(
+            HANDLE(hwnd.0),
+            &GUID_CONSOLE_DISPLAY_STATE,
+            REGISTER_NOTIFICATION_FLAGS(0),
+        )
+        .ok()
+    };
     let ctx = Box::new(TrayCtx {
         state: Arc::clone(&state),
         hwnd,
         nid,
         wm_taskbar_created,
+        power_notify,
         menu_peer_ids: Vec::new(),
         menu_share_hwnds: Vec::new(),
     });
@@ -353,6 +375,9 @@ pub fn run_tray_daemon(state: Arc<SharedTelemetry>) {
             DispatchMessageW(&msg);
         }
         let _ = Shell_NotifyIconW(NIM_DELETE, &(*ctx_ptr).nid);
+        if let Some(hpn) = (*ctx_ptr).power_notify.take() {
+            let _ = UnregisterPowerSettingNotification(hpn);
+        }
         let _ = DestroyWindow(hwnd);
         drop(Box::from_raw(ctx_ptr));
     }
@@ -417,14 +442,28 @@ unsafe extern "system" fn tray_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_POWERBROADCAST => {
-            if (wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC || wparam.0 as u32 == PBT_APMRESUMESUSPEND)
-                && !ctx_ptr.is_null()
-            {
-                let ctx = unsafe { &mut *ctx_ptr };
+        WM_POWERBROADCAST if !ctx_ptr.is_null() => {
+            let ctx = unsafe { &mut *ctx_ptr };
+            let ev = wparam.0 as u32;
+            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                 ctx.state.wake_discovery_flag.store(true, Ordering::Release);
+                ctx.state.rescue_vdd_flag.store(true, Ordering::Release);
+            } else if ev == PBT_POWERSETTINGCHANGE && lparam.0 != 0 {
+                let pbs = unsafe { &*(lparam.0 as *const POWERBROADCAST_SETTING) };
+                if pbs.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && pbs.DataLength >= 1 {
+                    let disp_state = pbs.Data[0];
+                    // 1 = Display ON (woke from sleep): rescue any displaced windows & detach idle VDD!
+                    if disp_state == 1 {
+                        ctx.state.rescue_vdd_flag.store(true, Ordering::Release);
+                    }
+                }
             }
             LRESULT(1)
+        }
+        WM_DISPLAYCHANGE if !ctx_ptr.is_null() => {
+            let ctx = unsafe { &mut *ctx_ptr };
+            ctx.state.rescue_vdd_flag.store(true, Ordering::Release);
+            LRESULT(0)
         }
         WM_TRAY_CALLBACK if !ctx_ptr.is_null() => {
             let ctx = unsafe { &mut *ctx_ptr };
@@ -520,21 +559,13 @@ unsafe extern "system" fn tray_wnd_proc(
                     std::thread::spawn(|| {
                         show_toast_box(
                             "Off-Screen Window Parking",
-                            "To keep shared apps (Discord, Calculator, Chrome, etc.) completely off your main monitor with 100% native mouse & keyboard support, add a 2nd display space to this PC:\n\n1. Software (Free): Install the signed Virtual Display Driver (github.com/VirtualDrivers/Virtual-Display-Driver).\n2. Hardware (Zero drivers): Plug a $3 HDMI/DisplayPort dummy plug into a free GPU port.\n\nDuckTape detects the 2nd display automatically, parks shared windows there while streaming them to your Client, keeps your PC cursor from wandering onto it, and returns every window to your main monitor when you stop sharing.",
+                            "To keep shared apps (Discord, Calculator, Chrome, etc.) completely off your main monitor with 100% native mouse & keyboard support:\n\n1. Run DuckTape-Setup.exe as Server with 'Install Virtual Display Driver' checked (one-click, automatic on-demand attach/detach — stays in single-monitor mode whenever you are not sharing).\n2. Or plug a $3 HDMI/DisplayPort dummy plug into a free GPU port.\n\nDuckTape automatically parks shared windows off-screen, fences your PC mouse off the virtual display, rescues unshared windows after monitor sleep, and returns shared apps to your main monitor as soon as you stop sharing.",
                             false,
                         );
                     });
                 }
-                IDM_BG_WINDOW_INPUT => {
-                    let en = {
-                        let mut cfg = ctx.state.config.lock().unwrap();
-                        cfg.keep_window_in_background = !cfg.keep_window_in_background;
-                        let _ = cfg.save();
-                        cfg.keep_window_in_background
-                    };
-                    ctx.state
-                        .keep_window_in_background
-                        .store(en, Ordering::Release);
+                IDM_RESCUE_WINDOWS => {
+                    ctx.state.rescue_vdd_flag.store(true, Ordering::Release);
                 }
                 IDM_PAIR => {
                     let pin = generate_pairing_pin();
@@ -760,52 +791,102 @@ fn show_context_menu(ctx: &mut TrayCtx) {
                 PCWSTR(wide(&format!("Stop Sharing ({shared_title})")).as_ptr()),
             );
         }
-        if let Some(sec) = secondary_parking_monitor() {
-            let park_lbl = if sec.is_virtual {
-                format!("Park Shared Window on Virtual Display ({}x{})", sec.width, sec.height)
-            } else {
-                format!("Park Shared Window on 2nd Display ({}x{})", sec.width, sec.height)
-            };
-            let park_flags = if ctx.state.park_on_secondary_display.load(Ordering::Relaxed) {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                menu,
-                park_flags,
-                IDM_PARK_SECONDARY,
-                PCWSTR(wide(&park_lbl).as_ptr()),
-            );
-            let fence_flags = if ctx.state.fence_parking_cursor.load(Ordering::Relaxed) {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                menu,
-                fence_flags,
-                IDM_FENCE_CURSOR,
-                PCWSTR(wide("Keep PC Mouse off 2nd Display").as_ptr()),
-            );
-        } else {
-            let _ = AppendMenuW(
-                menu,
-                MF_STRING,
-                IDM_PARK_SETUP_INFO,
-                PCWSTR(wide("2nd Display Parking (Not Detected — Setup...)").as_ptr()),
-            );
-            let bg_flags = if ctx.state.keep_window_in_background.load(Ordering::Relaxed) {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            };
-            let _ = AppendMenuW(
-                menu,
-                bg_flags,
-                IDM_BG_WINDOW_INPUT,
-                PCWSTR(wide("Experimental: Background Input (Single Display)").as_ptr()),
-            );
+        match virtual_display_status() {
+            VirtualDisplayStatus::Attached(sec) => {
+                let park_lbl = format!(
+                    "Park Shared Window on Virtual Display ({}x{} · Active)",
+                    sec.width, sec.height
+                );
+                let park_flags = if ctx.state.park_on_secondary_display.load(Ordering::Relaxed) {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(
+                    menu,
+                    park_flags,
+                    IDM_PARK_SECONDARY,
+                    PCWSTR(wide(&park_lbl).as_ptr()),
+                );
+                let fence_flags = if ctx.state.fence_parking_cursor.load(Ordering::Relaxed) {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(
+                    menu,
+                    fence_flags,
+                    IDM_FENCE_CURSOR,
+                    PCWSTR(wide("Keep PC Mouse off Virtual Display").as_ptr()),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    IDM_RESCUE_WINDOWS,
+                    PCWSTR(wide("Rescue Windows from Virtual Display").as_ptr()),
+                );
+            }
+            VirtualDisplayStatus::StandbyInstalled => {
+                let park_flags = if ctx.state.park_on_secondary_display.load(Ordering::Relaxed) {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(
+                    menu,
+                    park_flags,
+                    IDM_PARK_SECONDARY,
+                    PCWSTR(wide("Park Shared Window on Virtual Display (On-Demand)").as_ptr()),
+                );
+                let fence_flags = if ctx.state.fence_parking_cursor.load(Ordering::Relaxed) {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                let _ = AppendMenuW(
+                    menu,
+                    fence_flags,
+                    IDM_FENCE_CURSOR,
+                    PCWSTR(wide("Keep PC Mouse off Virtual Display").as_ptr()),
+                );
+            }
+            VirtualDisplayStatus::NotInstalled => {
+                if let Some(sec) = secondary_parking_monitor() {
+                    let park_lbl = format!(
+                        "Park Shared Window on 2nd Display ({}x{})",
+                        sec.width, sec.height
+                    );
+                    let park_flags = if ctx.state.park_on_secondary_display.load(Ordering::Relaxed) {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    let _ = AppendMenuW(
+                        menu,
+                        park_flags,
+                        IDM_PARK_SECONDARY,
+                        PCWSTR(wide(&park_lbl).as_ptr()),
+                    );
+                    let fence_flags = if ctx.state.fence_parking_cursor.load(Ordering::Relaxed) {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    let _ = AppendMenuW(
+                        menu,
+                        fence_flags,
+                        IDM_FENCE_CURSOR,
+                        PCWSTR(wide("Keep PC Mouse off 2nd Display").as_ptr()),
+                    );
+                } else {
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_STRING,
+                        IDM_PARK_SETUP_INFO,
+                        PCWSTR(wide("Hidden 2nd Display Parking (Setup Guide...)").as_ptr()),
+                    );
+                }
+            }
         }
         let gm_flags = if ctx.state.game_mode.load(Ordering::Relaxed) {
             MF_STRING | MF_CHECKED

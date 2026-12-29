@@ -386,6 +386,129 @@ pub fn restore_parked_window(saved: &SavedWindowPlacement) {
     }
 }
 
+/// Virtual Display Guardian: evacuate any unshared visible top-level application window that
+/// Windows moved onto a headless virtual display (e.g., after monitor sleep/wake or accidental
+/// placement) right back onto the primary monitor's work area.
+/// Keeps `allowed_hwnd` and any owned windows of its process untouched on the parking display.
+pub fn evacuate_unshared_windows_from_monitor(
+    allowed_hwnd: Option<isize>,
+    vdd_rect: RECT,
+    primary_work: RECT,
+) -> usize {
+    struct GuardCtx {
+        self_pid: u32,
+        allowed_hwnd: isize,
+        allowed_pid: u32,
+        vdd_rect: RECT,
+        primary_work: RECT,
+        rescued: usize,
+    }
+
+    let allowed_hwnd_raw = allowed_hwnd.unwrap_or(0);
+    let mut allowed_pid = 0u32;
+    if allowed_hwnd_raw != 0 {
+        let ah = HWND(allowed_hwnd_raw as *mut c_void);
+        unsafe {
+            if IsWindow(Some(ah)).as_bool() {
+                GetWindowThreadProcessId(ah, Some(&mut allowed_pid));
+            }
+        }
+    }
+
+    let mut ctx = GuardCtx {
+        self_pid: unsafe { GetCurrentProcessId() },
+        allowed_hwnd: allowed_hwnd_raw,
+        allowed_pid,
+        vdd_rect,
+        primary_work,
+        rescued: 0,
+    };
+
+    unsafe extern "system" fn guard_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut GuardCtx) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let hraw = hwnd.0 as isize;
+            if hraw == ctx.allowed_hwnd {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == ctx.self_pid || (ctx.allowed_pid != 0 && pid == ctx.allowed_pid) {
+                return BOOL(1);
+            }
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            if (style & WS_CHILD.0) != 0 {
+                return BOOL(1);
+            }
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            if is_window_cloaked(hwnd) {
+                return BOOL(1);
+            }
+            let cls = get_class_name(hwnd);
+            if is_ignored_shell_class(&cls) {
+                return BOOL(1);
+            }
+            let Some(bounds) = get_window_bounds(hwnd) else {
+                return BOOL(1);
+            };
+            if (bounds.right - bounds.left) < 60 || (bounds.bottom - bounds.top) < 40 {
+                return BOOL(1);
+            }
+            if !is_rect_mostly_in(bounds, ctx.vdd_rect) {
+                return BOOL(1);
+            }
+
+            // Rescue stranded window back onto primary monitor!
+            let pw = (ctx.primary_work.right - ctx.primary_work.left).max(320);
+            let ph = (ctx.primary_work.bottom - ctx.primary_work.top).max(240);
+            let was_zoomed = IsZoomed(hwnd).as_bool();
+            let win_w = (bounds.right - bounds.left).clamp(240, pw);
+            let win_h = (bounds.bottom - bounds.top).clamp(180, ph);
+            let rel_x = (bounds.left - ctx.vdd_rect.left).clamp(0, (pw - win_w).max(0));
+            let rel_y = (bounds.top - ctx.vdd_rect.top).clamp(0, (ph - win_h).max(0));
+            let dest_ext = RECT {
+                left: ctx.primary_work.left + rel_x,
+                top: ctx.primary_work.top + rel_y,
+                right: ctx.primary_work.left + rel_x + win_w,
+                bottom: ctx.primary_work.top + rel_y + win_h,
+            };
+
+            let mut wp = WINDOWPLACEMENT {
+                length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if was_zoomed && GetWindowPlacement(hwnd, &mut wp).is_ok() {
+                wp.rcNormalPosition = RECT {
+                    left: ctx.primary_work.left + 60,
+                    top: ctx.primary_work.top + 40,
+                    right: (ctx.primary_work.left + 60 + (pw * 4 / 5)).min(ctx.primary_work.right),
+                    bottom: (ctx.primary_work.top + 40 + (ph * 4 / 5)).min(ctx.primary_work.bottom),
+                };
+                wp.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                let _ = SetWindowPlacement(hwnd, &wp);
+                let _ = place_window_at_ext_rect(hwnd, wp.rcNormalPosition);
+                wp.showCmd = SW_SHOWMAXIMIZED.0 as u32;
+                let _ = SetWindowPlacement(hwnd, &wp);
+            } else {
+                let _ = place_window_at_ext_rect(hwnd, dest_ext);
+            }
+            ctx.rescued += 1;
+        }
+        BOOL(1)
+    }
+
+    unsafe {
+        let _ = EnumWindows(Some(guard_cb), LPARAM((&mut ctx as *mut GuardCtx) as isize));
+    }
+    ctx.rescued
+}
+
 pub fn is_window_foreground_or_owned(hwnd_raw: isize) -> bool {
     let hwnd = HWND(hwnd_raw as *mut c_void);
     unsafe {

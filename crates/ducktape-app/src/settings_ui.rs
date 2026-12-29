@@ -6,7 +6,9 @@ use crate::os_setup::{
 use ducktape_crypto::generate_pairing_pin;
 use ducktape_protocol::MonitorEdge;
 use ducktape_video::CodecPreference;
-use ducktape_video::display::{primary_monitor, secondary_parking_monitor};
+use ducktape_video::display::{
+    VirtualDisplayStatus, primary_monitor, secondary_parking_monitor, virtual_display_status,
+};
 use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -253,20 +255,28 @@ fn peers_from_cfg(cfg: &AppConfig) -> Vec<PeerUiRow> {
 }
 
 fn detect_display_label() -> String {
-    match (primary_monitor(), secondary_parking_monitor()) {
-        (Some(p), Some(s)) if s.is_virtual => format!(
-            "Primary {}x{} · Virtual Parking Ready ({}x{})",
+    let Some(p) = primary_monitor() else {
+        return "App Window Sharing Ready".into();
+    };
+    match virtual_display_status() {
+        VirtualDisplayStatus::Attached(s) => format!(
+            "Primary {}x{} · Virtual Display Active ({}x{})",
             p.width, p.height, s.width, s.height
         ),
-        (Some(p), Some(s)) => format!(
-            "Primary {}x{} · 2nd Display Parking Ready ({}x{})",
-            p.width, p.height, s.width, s.height
+        VirtualDisplayStatus::StandbyInstalled => format!(
+            "Primary {}x{} · Virtual Display Ready (On-Demand)",
+            p.width, p.height
         ),
-        (Some(p), None) => format!(
-            "Primary {}x{} @ {}Hz · Single Display",
-            p.width, p.height, p.refresh_hz
-        ),
-        _ => "App Window Sharing Ready".into(),
+        VirtualDisplayStatus::NotInstalled => match secondary_parking_monitor() {
+            Some(s) => format!(
+                "Primary {}x{} · 2nd Display Ready ({}x{})",
+                p.width, p.height, s.width, s.height
+            ),
+            None => format!(
+                "Primary {}x{} @ {}Hz · Single Display",
+                p.width, p.height, p.refresh_hz
+            ),
+        },
     }
 }
 
@@ -928,7 +938,7 @@ fn render_ui(st: &mut SettingsUiState) {
         draw_text(
             &rt,
             &st.font_small,
-            &format!("v0.5.0  ·  Device ID {}", st.fingerprint),
+            &format!("v0.6.0  ·  Device ID {}", st.fingerprint),
             D2D_RECT_F {
                 left: 86.0,
                 top: 44.0,

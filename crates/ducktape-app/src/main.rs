@@ -193,7 +193,7 @@ fn main() {
             "--help" | "-h" => {
                 attach_cli_console();
                 println!(
-                    "DuckTape 0.5.0 — Software KVM & App Window Sharing for Windows\n\
+                    "DuckTape 0.6.0 — Software KVM & App Window Sharing for Windows\n\
                      Usage:\n\
                        ducktape.exe                    Start system tray daemon\n\
                        ducktape.exe --settings         Open Settings window\n\

@@ -23,7 +23,7 @@ DuckTape lets one keyboard and mouse seamlessly control two computers side by si
 
 - **Low-Latency Software KVM:** Moves pointer, keyboard, scroll, and clipboard (`Ctrl+C` / `Ctrl+V` for text and images) smoothly across any configured screen edge.
 - **Native App Window Sharing:** Captures an individual Server window directly via Windows Graphics Capture (`WGC`) with automatic `PrintWindow` fallback—no custom driver bundled in DuckTape, and works out of the box on single-monitor PCs.
-- **Off-Screen Secondary Display Parking:** If your Server PC has a secondary display space (such as a $3 HDMI/DP dummy plug or the signed open-source [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)), DuckTape automatically parks the shared window there—completely off your primary monitor—so **100% of apps** (including UWP/Store apps like Calculator, Electron apps like Discord, right-click menus, and drag-and-drop) work natively without ever popping over your main screen. DuckTape fences your PC mouse off the parking display, restores main-monitor focus when your cursor returns, and moves every parked window right back to your primary monitor when sharing stops.
+- **On-Demand Off-Screen Window Parking (One-Click Setup):** `DuckTape-Setup.exe` optionally installs the signed MIT [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) on Server PCs and keeps it **detached** whenever you aren't sharing—so Windows stays in pure single-monitor mode during daily use, gaming, and monitor sleep. The moment you share an app, DuckTape attaches the virtual display in ~30 ms, parks only that app there so **100% of apps** (Discord, UWP Calculator, Chrome, right-click menus, drag-and-drop) work natively off your main screen, guards against stray windows after monitor wake, and detaches back to single-monitor mode as soon as you close the viewer.
 - **Two-Way Interactive Control:** Opens a resizable native window on the Client; clicks, scroll wheel, keyboard input, and window resizes drive the live application on the Server, and closing the viewer simply stops sharing without closing the app.
 - **Resilient Over Wi-Fi:** Adaptive motion coalescing with immediate discrete event flushes, unacked event tail + state bitmask recovery over UDP so keys or mouse buttons never get stuck on packet loss, and suppression of periodic Windows Wi-Fi background roaming scans while connected.
 - **Crisp `DuckTile` Video Pipeline:** Streams lossless 4:4:4 `DuckTile` dirty-tile deltas for crisp text and code, switching automatically to adaptive `DuckTile Motion` during heavy scrolling/video followed by a lossless refinement pass.
@@ -48,7 +48,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AmirRn
 1. **Installer (Recommended):** Run `DuckTape-Setup.exe` on both machines.
    - Choose **Server** on the PC whose mouse, keyboard, or app windows you want to share.
    - Choose **Client** on the PC sitting beside it.
-   - The installer configures LocalSubnet firewall rules, optional sign-in startup, and launches DuckTape into Settings.
+   - The installer configures LocalSubnet firewall rules, optional on-demand Virtual Display Driver (Server), optional sign-in startup, and launches DuckTape into Settings.
 2. **Portable Executable:** Download `ducktape.exe` and run it directly without installation. Firewall and startup rules can be configured with one click inside Settings or the tray menu.
 
 ### Pairing Your Devices
@@ -63,7 +63,7 @@ Download the latest release from [**GitHub Releases**](https://github.com/AmirRn
 
 - Press `Ctrl + Alt + Right`, drag an app window against the configured screen edge, or right-click the **Tray Icon → Share Window** to pick any open Server window.
 - Interact directly inside the Client window (click, scroll, type, or resize); close the Client window or choose **Stop Sharing** in the tray when finished.
-- **Want shared apps completely hidden from your main PC monitor?** Add a second display space to the Server PC (a cheap HDMI/DisplayPort dummy plug, or the free signed [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)). DuckTape detects it automatically—shared apps park off-screen there while streaming to your Client and return to your primary monitor as soon as you close the viewer.
+- **Off-screen hidden mode:** When installed with the Server Virtual Display Driver option (or with a physical 2nd display / HDMI dummy plug), DuckTape attaches the virtual display on-demand while sharing, keeps your PC monitor completely unobstructed, and detaches cleanly back to single-monitor mode when you stop sharing.
 
 ## Keyboard Shortcuts
 

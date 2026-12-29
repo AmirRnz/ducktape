@@ -15,10 +15,12 @@ path = "src/main.rs"
 lz4_flex.workspace = true
 
 [dependencies]
+ducktape-video.workspace = true
 lz4_flex.workspace = true
 sha2.workspace = true
 windows-numerics.workspace = true
 windows = { workspace = true, features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",

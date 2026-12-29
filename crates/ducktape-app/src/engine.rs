@@ -25,14 +25,17 @@ use ducktape_protocol::{
     VIDEO_FLAG_KEYFRAME, VideoCodec,
 };
 use ducktape_video::CodecPreference;
-use ducktape_video::display::{primary_monitor, secondary_parking_monitor};
+use ducktape_video::display::{
+    VirtualDisplayStatus, attach_virtual_display, detach_virtual_display, primary_monitor,
+    secondary_parking_monitor, virtual_display_status,
+};
 use ducktape_video::ducktile::{DuckTileDecoder, DuckTileEncoder, TileRect};
 use ducktape_video::mf_h264::{MfH264Decoder, probe_gpu_capabilities};
 use ducktape_video::renderer::{ProjectionViewer, ViewerEvent};
 use ducktape_video::watcher::{
-    BackgroundWindowInput, SavedWindowPlacement, WindowDragWatcher, activate_window_for_input,
-    find_foreground_app_window, get_foreground_app_hwnd, get_window_bounds_raw,
-    get_window_text_raw, is_rect_mostly_in, is_uwp_app_window, is_window_alive_and_visible,
+    SavedWindowPlacement, WindowDragWatcher, activate_window_for_input,
+    evacuate_unshared_windows_from_monitor, find_foreground_app_window, get_foreground_app_hwnd,
+    get_window_bounds_raw, get_window_text_raw, is_rect_mostly_in, is_window_alive_and_visible,
     is_window_foreground_or_owned, is_window_minimized, park_window_on_monitor,
     resize_window_to_size, restore_cursor_pos, restore_parked_window, save_cursor_pos,
 };
@@ -100,6 +103,8 @@ pub struct SharedTelemetry {
     pub keep_window_in_background: AtomicBool,
     pub shared_window_parked: AtomicBool,
     pub returned_to_local_flag: AtomicBool,
+    pub rescue_vdd_flag: AtomicBool,
+    pub vdd_attached_by_ducktape: AtomicBool,
     pub rtt_us: Arc<AtomicU32>,
     pub fps: AtomicU32,
     pub peer_name: Mutex<String>,
@@ -141,6 +146,8 @@ impl SharedTelemetry {
             keep_window_in_background: AtomicBool::new(bg_win),
             shared_window_parked: AtomicBool::new(false),
             returned_to_local_flag: AtomicBool::new(false),
+            rescue_vdd_flag: AtomicBool::new(false),
+            vdd_attached_by_ducktape: AtomicBool::new(false),
             rtt_us: Arc::new(AtomicU32::new(0)),
             fps: AtomicU32::new(0),
             peer_name: Mutex::new(String::new()),
@@ -338,6 +345,43 @@ fn local_caps(cfg: &AppConfig, h264_hw: bool) -> LocalCaps {
     }
 }
 
+/// Evacuate any stranded windows from an active virtual display back to the primary monitor
+/// and detach the virtual display so Windows stays in clean single-monitor mode when idle.
+pub fn cleanup_idle_virtual_display(state: &SharedTelemetry, reason: &str) {
+    let is_server = state
+        .config
+        .lock()
+        .map(|c| c.device_role() == DeviceRole::Server)
+        .unwrap_or(false);
+    if !is_server {
+        return;
+    }
+    if let Some(sec) = secondary_parking_monitor()
+        && sec.is_virtual
+    {
+        if let Some(pm) = primary_monitor() {
+            let rescued = evacuate_unshared_windows_from_monitor(None, sec.rect, pm.work_rect);
+            if rescued > 0 {
+                log_event(&format!(
+                    "Virtual Display Guardian rescued {rescued} window(s) to primary monitor ({reason})"
+                ));
+            }
+        }
+        match detach_virtual_display() {
+            Ok(true) => {
+                log_event(&format!("Detached on-demand virtual display ({reason})"));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                log_event(&format!("Virtual display detach skipped ({reason}): {e}"));
+            }
+        }
+    }
+    state
+        .vdd_attached_by_ducktape
+        .store(false, Ordering::Release);
+}
+
 pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
     opt_out_win11_timer_throttling();
     boost_process_priority();
@@ -351,6 +395,7 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
         gpu_caps.h264_hw_decode_safe,
         gpu_caps.flip_discard_safe
     ));
+    cleanup_idle_virtual_display(&state, "startup");
 
     while !state.stop_flag.load(Ordering::Acquire) {
         let cfg = state.config.lock().unwrap().clone();
@@ -400,6 +445,9 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
         while !state.stop_flag.load(Ordering::Acquire)
             && !state.reload_flag.load(Ordering::Acquire)
         {
+            if state.rescue_vdd_flag.swap(false, Ordering::AcqRel) {
+                cleanup_idle_virtual_display(&state, "display event while idle");
+            }
             if ip_flag
                 .as_ref()
                 .is_some_and(|f| f.swap(false, Ordering::AcqRel))
@@ -672,6 +720,7 @@ pub fn run_daemon_engine(state: Arc<SharedTelemetry>) {
             );
         }
     }
+    cleanup_idle_virtual_display(&state, "shutdown");
 }
 
 fn run_active_session(
@@ -985,7 +1034,6 @@ fn run_active_session(
     let mut last_peer_rx = Instant::now();
     let mut end_reason = "stream closed";
     let mut remote_win_injector = InputInjector::new();
-    let mut bg_win_input = BackgroundWindowInput::new();
     let mut saved_pc_fg_hwnd: Option<isize> = None;
 
     while !state.stop_flag.load(Ordering::Acquire)
@@ -1121,17 +1169,10 @@ fn run_active_session(
                             })
                         });
                         if let Some((hwnd, ox, oy, parked, park_work)) = target {
-                            // Parked windows on Display 2 always use real OS SendInput so 100% of apps
-                            // (UWP Calculator, Discord, right-click menus, drag-and-drop) work natively
-                            // while staying completely off the primary PC monitor.
-                            let use_bg_messages = !parked
-                                && state.keep_window_in_background.load(Ordering::Relaxed)
-                                && !is_uwp_app_window(hwnd);
-                            if use_bg_messages {
-                                bg_win_input.dispatch(hwnd, ox, oy, kind, x, y, param1, param2);
-                                continue;
-                            }
-
+                            // Always use native OS SendInput so 100% of apps (Discord, UWP Calculator,
+                            // browsers, right-click menus, drag-and-drop) respond reliably. When the
+                            // window is parked on the on-demand virtual display, it stays completely
+                            // off the primary PC monitor while receiving full native input.
                             let is_remote_captured = shared_cap_opt
                                 .as_ref()
                                 .is_some_and(|c| c.capturing.load(Ordering::Relaxed));
@@ -1286,7 +1327,6 @@ fn run_active_session(
                     }
                     ControlMsg::RemoteWindowClose if cfg.device_role() == DeviceRole::Server => {
                         remote_win_injector.release_all();
-                        bg_win_input.reset();
                         state.stop_share_flag.store(true, Ordering::Release);
                     }
                     _ => {}
@@ -1328,12 +1368,13 @@ fn run_active_session(
         let _ = h.join();
     }
     remote_win_injector.release_all();
-    bg_win_input.reset();
     if let Some(prev) = shared_window.lock().unwrap().take()
         && let Some(saved) = prev.saved_placement
     {
         restore_parked_window(&saved);
+        std::thread::sleep(Duration::from_millis(60));
     }
+    cleanup_idle_virtual_display(&state, "session ended");
     state.shared_window_parked.store(false, Ordering::Release);
     *state.shared_window_title.lock().unwrap() = String::new();
     state.linked.store(false, Ordering::Release);
@@ -1424,12 +1465,13 @@ fn run_host_video_loop(
     let mut pending_kf = false;
     let mut refine_band: Option<(u8, Instant)> = None;
     let mut shared_started_at = Instant::now() - Duration::from_secs(1);
-    let mut last_mon_sync = Instant::now() - Duration::from_secs(5);
+    let mut last_guard_tick = Instant::now() - Duration::from_secs(5);
     let mut fps_count = 0u32;
     let mut fps_timer = Instant::now();
 
     let stop_sharing = |win_arc: &Mutex<Option<SharedWindow>>,
                         win_state: &SharedTelemetry,
+                        cap_state: &ducktape_input::capture::SharedCaptureState,
                         ctrl: &Mutex<(TcpStream, SessionCipher)>,
                         cap: &mut Option<WindowCapturer>,
                         enc: &mut Option<DuckTileEncoder>,
@@ -1438,7 +1480,9 @@ fn run_host_video_loop(
                         dims: &mut (u16, u16),
                         ref_band: &mut Option<(u8, Instant)>,
                         reason: Option<&str>| {
+        let mut had_parked = false;
         if let Some(s) = win_arc.lock().unwrap().take() {
+            had_parked = s.parked;
             if let Some(saved) = s.saved_placement {
                 restore_parked_window(&saved);
             }
@@ -1460,18 +1504,54 @@ fn run_host_video_loop(
             *win_state.active_codec.lock().unwrap() = "Idle".into();
             send_ctrl_msg(ctrl, &ControlMsg::DisplaySleep);
         }
+        if had_parked || win_state.vdd_attached_by_ducktape.load(Ordering::Acquire) {
+            cap_state.set_parking_fence(None);
+            std::thread::sleep(Duration::from_millis(60));
+            cleanup_idle_virtual_display(win_state, "sharing stopped");
+        }
     };
 
     while !stop.load(Ordering::Acquire) {
-        if last_mon_sync.elapsed() >= Duration::from_secs(2) {
-            last_mon_sync = Instant::now();
-            if let Some(pm) = primary_monitor() {
+        let rescue_now = state.rescue_vdd_flag.swap(false, Ordering::AcqRel);
+        if rescue_now || last_guard_tick.elapsed() >= Duration::from_millis(500) {
+            last_guard_tick = Instant::now();
+            let pm_opt = primary_monitor();
+            if let Some(pm) = &pm_opt {
                 shared_cap.set_primary_rect(pm.rect);
             }
-            if state.fence_parking_cursor.load(Ordering::Relaxed)
-                && let Some(sec) = secondary_parking_monitor()
-            {
-                shared_cap.set_parking_fence(Some(sec.rect));
+            if let Some(sec) = secondary_parking_monitor() {
+                if state.fence_parking_cursor.load(Ordering::Relaxed) {
+                    shared_cap.set_parking_fence(Some(sec.rect));
+                } else {
+                    shared_cap.set_parking_fence(None);
+                }
+                if sec.is_virtual {
+                    let active_hwnd = shared_window.lock().unwrap().as_ref().map(|s| s.hwnd);
+                    if let Some(sh) = active_hwnd {
+                        if let Some(pm) = &pm_opt {
+                            let rescued = evacuate_unshared_windows_from_monitor(
+                                Some(sh),
+                                sec.rect,
+                                pm.work_rect,
+                            );
+                            if rescued > 0 {
+                                log_event(&format!(
+                                    "Virtual Display Guardian rescued {rescued} unshared window(s) back to primary monitor"
+                                ));
+                            }
+                        }
+                    } else {
+                        shared_cap.set_parking_fence(None);
+                        cleanup_idle_virtual_display(
+                            &state,
+                            if rescue_now {
+                                "display wake guardian"
+                            } else {
+                                "idle guardian"
+                            },
+                        );
+                    }
+                }
             } else {
                 shared_cap.set_parking_fence(None);
             }
@@ -1488,6 +1568,7 @@ fn run_host_video_loop(
             stop_sharing(
                 &shared_window,
                 &state,
+                &shared_cap,
                 &ctrl_tx,
                 &mut capturer,
                 &mut tile_enc,
@@ -1522,6 +1603,7 @@ fn run_host_video_loop(
                     stop_sharing(
                         &shared_window,
                         &state,
+                        &shared_cap,
                         &ctrl_tx,
                         &mut capturer,
                         &mut tile_enc,
@@ -1560,27 +1642,57 @@ fn run_host_video_loop(
                     right: 1920,
                     bottom: 1040,
                 });
-            let (parked, work_rect, saved_placement, mode_tag) =
-                if state.park_on_secondary_display.load(Ordering::Relaxed)
-                    && let Some(sec) = secondary_parking_monitor()
-                {
-                    if state.fence_parking_cursor.load(Ordering::Relaxed) {
-                        shared_cap.set_parking_fence(Some(sec.rect));
+
+            // On-demand virtual display attach: if no secondary display is currently active
+            // but an installed virtual display driver is in standby, attach it in ~30 ms!
+            let parking_mon = if state.park_on_secondary_display.load(Ordering::Relaxed) {
+                if let Some(sec) = secondary_parking_monitor() {
+                    Some(sec)
+                } else if matches!(
+                    virtual_display_status(),
+                    VirtualDisplayStatus::StandbyInstalled
+                ) {
+                    match attach_virtual_display() {
+                        Ok(vmon) => {
+                            state
+                                .vdd_attached_by_ducktape
+                                .store(true, Ordering::Release);
+                            log_event(&format!(
+                                "Attached on-demand virtual display ({}x{})",
+                                vmon.width, vmon.height
+                            ));
+                            Some(vmon)
+                        }
+                        Err(e) => {
+                            log_event(&format!("On-demand virtual display attach failed: {e}"));
+                            None
+                        }
                     }
-                    let new_saved = park_window_on_monitor(hwnd, sec.work_rect);
-                    let saved = existing_saved.filter(|s| s.was_moved).or(new_saved);
-                    let tag = if sec.is_virtual {
-                        "Parked / Virtual Display"
-                    } else {
-                        "Parked / 2nd Display"
-                    };
-                    (true, sec.work_rect, saved, tag)
                 } else {
-                    if let Some(saved) = existing_saved {
-                        restore_parked_window(&saved);
-                    }
-                    (false, primary_work, None, "Primary Display")
+                    None
+                }
+            } else {
+                None
+            };
+
+            let (parked, work_rect, saved_placement, mode_tag) = if let Some(sec) = parking_mon {
+                if state.fence_parking_cursor.load(Ordering::Relaxed) {
+                    shared_cap.set_parking_fence(Some(sec.rect));
+                }
+                let new_saved = park_window_on_monitor(hwnd, sec.work_rect);
+                let saved = existing_saved.filter(|s| s.was_moved).or(new_saved);
+                let tag = if sec.is_virtual {
+                    "Parked / Virtual Display"
+                } else {
+                    "Parked / 2nd Display"
                 };
+                (true, sec.work_rect, saved, tag)
+            } else {
+                if let Some(saved) = existing_saved {
+                    restore_parked_window(&saved);
+                }
+                (false, primary_work, None, "Primary Display")
+            };
 
             match WindowCapturer::new(hwnd) {
                 Ok(cap) => {
@@ -1629,6 +1741,8 @@ fn run_host_video_loop(
                     if let Some(saved) = saved_placement {
                         restore_parked_window(&saved);
                     }
+                    shared_cap.set_parking_fence(None);
+                    cleanup_idle_virtual_display(&state, "capture init failed");
                     state.shared_window_parked.store(false, Ordering::Release);
                     log_event(&format!("Window capture init failed for {clean_title}: {e}"));
                 }
@@ -1654,6 +1768,7 @@ fn run_host_video_loop(
             stop_sharing(
                 &shared_window,
                 &state,
+                &shared_cap,
                 &ctrl_tx,
                 &mut capturer,
                 &mut tile_enc,
